@@ -161,6 +161,206 @@ def fetch_pdb_from_web(pdb_code):
         return None
 
 
+# --- AUDITOR DE CONFIANZA IA (BOLTZ-2 / ALPHAFOLD 3) ---
+
+AF_CONF_COLORS = {
+    "very_high": "#0053D6",  # > 90 (Azul oscuro)
+    "confident": "#65CBF3",  # 70 - 90 (Azul claro)
+    "low": "#FFDB13",        # 50 - 70 (Amarillo)
+    "very_low": "#FF7D45",   # < 50 (Naranja)
+}
+
+
+def parse_ai_confidence_json(json_text):
+    """Extrae métricas de confianza de JSON generados por Boltz-2 o AlphaFold 3."""
+    if not json_text or not json_text.strip():
+        return {}
+    data = json.loads(json_text)
+    if isinstance(data, list) and data:
+        data = data[0]
+
+    def _pick(*keys):
+        for k in keys:
+            if k in data and data[k] is not None:
+                val = data[k]
+                if isinstance(val, (int, float)):
+                    return float(val)
+        return None
+
+    metrics = {
+        "ptm": _pick("ptm"),
+        "iptm": _pick("iptm"),
+        "complex_plddt": _pick("complex_plddt", "plddt"),
+        "complex_iplddt": _pick("complex_iplddt"),
+        "ligand_iptm": _pick("ligand_iptm"),
+        "protein_iptm": _pick("protein_iptm"),
+        "ranking_score": _pick("ranking_score", "confidence_score"),
+        "fraction_disordered": _pick("fraction_disordered"),
+        "has_clash": data.get("has_clash"),
+    }
+
+    # Normalizar complex_plddt si viene en escala 0-1 (típico en Boltz-2)
+    if metrics["complex_plddt"] is not None and metrics["complex_plddt"] <= 1.0:
+        metrics["complex_plddt"] *= 100.0
+    if metrics["complex_iplddt"] is not None and metrics["complex_iplddt"] <= 1.0:
+        metrics["complex_iplddt"] *= 100.0
+
+    # Extraer métricas por cadena si existen (chains_ptm / chain_pair_iptm)
+    if isinstance(data.get("chains_ptm"), dict):
+        metrics["chains_ptm"] = {str(k): float(v) for k, v in data["chains_ptm"].items()}
+    return metrics
+
+
+def load_ai_structure_and_plddt(filename, raw_bytes):
+    """
+    Lee un modelo .pdb o .cif de Boltz-2 / AlphaFold 3.
+    Devuelve: (pdb_text_normalizado, resumen_plddt_dict)
+    """
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "pdb"
+    text = raw_bytes.decode("utf-8", errors="ignore")
+
+    if ext in ("cif", "mmcif"):
+        parser = PDB.MMCIFParser(QUIET=True)
+        structure = parser.get_structure("ai_model", io.StringIO(text))
+    else:
+        parser = PDB.PDBParser(QUIET=True)
+        structure = parser.get_structure("ai_model", io.StringIO(text))
+
+    model = next(iter(structure))
+
+    # Recolectar todos los B-factors (pLDDT) para detectar si la escala es 0-1 o 0-100
+    all_bfactors = [atom.get_bfactor() for atom in model.get_atoms()]
+    if not all_bfactors:
+        raise ValueError("No se encontraron átomos en el archivo estructural.")
+
+    scale_factor = 100.0 if max(all_bfactors) <= 1.05 else 1.0
+
+    prot_plddts = []
+    lig_plddts = []
+    ion_plddts = []
+    per_chain = {}
+
+    for chain in model:
+        c_prot = []
+        c_lig = []
+        for res in chain:
+            if is_water(res):
+                continue
+            atoms = list(res.get_atoms())
+            if not atoms:
+                continue
+            mean_b = sum(a.get_bfactor() * scale_factor for a in atoms) / len(atoms)
+
+            # Normalizar el B-factor guardado en el átomo a escala 0-100 para el visor 3D
+            for a in atoms:
+                a.set_bfactor(round(a.get_bfactor() * scale_factor, 2))
+
+            if is_amino_acid(res):
+                prot_plddts.append(mean_b)
+                c_prot.append(mean_b)
+            elif is_ion(res):
+                ion_plddts.append(mean_b)
+            else:
+                lig_plddts.append(mean_b)
+                c_lig.append((res.get_resname().strip(), res.get_id()[1], round(mean_b, 1)))
+
+        if c_prot or c_lig:
+            per_chain[chain.id] = {
+                "prot_mean": round(sum(c_prot) / len(c_prot), 1) if c_prot else None,
+                "n_res": len(c_prot),
+                "ligands": c_lig,
+            }
+
+    # Exportar a PDB estándar con B-factors normalizados (0-100)
+    out_buf = io.StringIO()
+    io_writer = PDB.PDBIO()
+    io_writer.set_structure(structure)
+    io_writer.save(out_buf)
+    normalized_pdb = out_buf.getvalue()
+
+    n_prot = len(prot_plddts)
+    bands = {
+        "very_high": round(100.0 * sum(1 for x in prot_plddts if x > 90.0) / n_prot, 1) if n_prot else 0.0,
+        "confident": round(100.0 * sum(1 for x in prot_plddts if 70.0 <= x <= 90.0) / n_prot, 1) if n_prot else 0.0,
+        "low": round(100.0 * sum(1 for x in prot_plddts if 50.0 <= x < 70.0) / n_prot, 1) if n_prot else 0.0,
+        "very_low": round(100.0 * sum(1 for x in prot_plddts if x < 50.0) / n_prot, 1) if n_prot else 0.0,
+    }
+
+    summary = {
+        "prot_plddt_mean": round(sum(prot_plddts) / n_prot, 1) if n_prot else None,
+        "lig_plddt_mean": round(sum(lig_plddts) / len(lig_plddts), 1) if lig_plddts else None,
+        "ion_plddt_mean": round(sum(ion_plddts) / len(ion_plddts), 1) if ion_plddts else None,
+        "n_prot_res": n_prot,
+        "n_lig_res": len(lig_plddts),
+        "bands": bands,
+        "per_chain": per_chain,
+    }
+    return normalized_pdb, summary
+
+
+def build_af_confidence_view(pdb_str, show_ligand=True, spin=False):
+    """Visor 3D con la paleta oficial de confianza AlphaFold / Boltz (pLDDT en B-factor)."""
+    view = py3Dmol.view(width=700, height=520)
+    view.setBackgroundColor("#000000")
+    view.addModel(pdb_str, "pdb")
+
+    structure = PDB.PDBParser(QUIET=True).get_structure("v", io.StringIO(pdb_str))
+    model = next(iter(structure))
+
+    prot_groups = {col: {} for col in AF_CONF_COLORS.values()}
+    lig_groups = {col: {} for col in AF_CONF_COLORS.values()}
+
+    for chain in model:
+        for res in chain:
+            if is_water(res):
+                continue
+            atoms = list(res.get_atoms())
+            if not atoms:
+                continue
+            mean_b = sum(a.get_bfactor() for a in atoms) / len(atoms)
+            if mean_b > 90.0:
+                col = AF_CONF_COLORS["very_high"]
+            elif mean_b >= 70.0:
+                col = AF_CONF_COLORS["confident"]
+            elif mean_b >= 50.0:
+                col = AF_CONF_COLORS["low"]
+            else:
+                col = AF_CONF_COLORS["very_low"]
+
+            resnum = int(res.get_id()[1])
+            target = prot_groups if is_amino_acid(res) else lig_groups
+            target[col].setdefault(chain.id, []).append(resnum)
+
+    # Ocultar todo por defecto y pintar solo los grupos que tengan residuos
+    view.setStyle({"model": 0}, {})
+
+    for col, by_chain in prot_groups.items():
+        for ch, resis in by_chain.items():
+            unique_resis = sorted(set(resis))
+            if not unique_resis:
+                continue
+            view.setStyle(
+                {"model": 0, "chain": ch, "resi": unique_resis},
+                {"cartoon": {"color": col, "arrows": True, "thickness": 0.38}}
+            )
+
+    if show_ligand:
+        for col, by_chain in lig_groups.items():
+            for ch, resis in by_chain.items():
+                unique_resis = sorted(set(resis))
+                if not unique_resis:
+                    continue
+                view.setStyle(
+                    {"model": 0, "chain": ch, "resi": unique_resis},
+                    {"stick": {"color": col, "radius": 0.24}}
+                )
+
+    view.zoomTo()
+    if spin:
+        view.spin(True)
+    return view
+
+
 def get_structure_heterogens(pdb_text):
     """Escanea el PDB y devuelve una lista ordenada de nombres de residuos no estándar (HETATM que no son agua)."""
     structure = PDB.PDBParser(QUIET=True).get_structure("het", io.StringIO(pdb_text))
@@ -2948,7 +3148,8 @@ with tab1:
                 "Método de entrada:",
                 ["Código PDB (Ej. 1HSG, 4AKE)", 
                  "Subir archivo .pdb local", 
-                "Secuencia de aminoácidos (Generar scripts para HPC)"],
+                "Secuencia de aminoácidos (Generar scripts para HPC)",
+                "Auditor de Confianza IA (Boltz-2 / AlphaFold 3)"],
                 key="input_method"
             )
         
@@ -2987,57 +3188,148 @@ with tab1:
                             else:
                                 st.error("Error al descargar el PDB.")
                                 
-            elif input_method == "Subir archivo .pdb local":
-                up_pdb = st.file_uploader("Selecciona un archivo .pdb:", type=["pdb"], key="local_pdb_uploader")
-                if up_pdb is not None:
-                    file_sig = f"{up_pdb.name}_{up_pdb.size}"
-                    if st.session_state.get("last_uploaded_pdb") != file_sig:
-                        data = up_pdb.getvalue().decode("utf-8", errors="ignore")
-                        base_name = safe_name(up_pdb.name.rsplit(".", 1)[0])
-                        st.session_state["raw_pdb"] = data
-                        st.session_state["pdb_name"] = base_name
-                        st.session_state["molecule_title"] = extract_molecule_name(data, default_code=base_name)
-                        st.session_state["last_uploaded_pdb"] = file_sig
-                        st.session_state.pop("rec_prep", None)
-                        st.rerun()                                
-            
             elif input_method == "Secuencia de aminoácidos (Generar scripts para HPC)":
-                st.markdown("### 🧬 Generador de Configuración para Superordenador (HPC)")
-                st.info("Introduce tu secuencia para empaquetarla en los formatos nativos de AlphaFold2, Boltz-2 y Rosetta junto con sus scripts de SLURM.")
-                
-                seq_input = st.text_area(
-                    "Pega la secuencia de aminoácidos (código de una letra):",
-                    value="",
-                    placeholder="MKTAYIAKQRQISFVKSHF...",
-                    key="hpc_seq_input",
-                    height=120
+                st.markdown("### 🧬 Generador Multi-Entidad para Superordenador (HPC)")
+                st.info(
+                    "Configura complejos monoméricos, homodímeros, complejos proteína–proteína o "
+                    "proteína–ligando para **Boltz-2**, **AlphaFold2** y **Rosetta**."
                 )
-                
+
+                # --- 1. CADENAS PROTEICAS ---
+                st.markdown("#### 1. Cadenas proteicas")
+                n_chains = st.number_input(
+                    "Número de entidades proteicas distintas:",
+                    min_value=1,
+                    max_value=10,
+                    value=1,
+                    step=1,
+                    key="hpc_n_chains",
+                    help="Usa 1 para un monómero u homodímero (indicando ids A,B), o ≥2 para complejos heteroméricos."
+                )
+
+                protein_entries = []
+                default_ids = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+
+                for idx in range(int(n_chains)):
+                    with st.container(border=True):
+                        c_id, c_seq = st.columns([1, 3])
+                        with c_id:
+                            raw_ids = st.text_input(
+                                f"ID(s) de cadena #{idx + 1}:",
+                                value=default_ids[idx] if idx < len(default_ids) else f"P{idx + 1}",
+                                key=f"hpc_chain_id_{idx}",
+                                help="Para un homodímero con la misma secuencia, escribe: A, B"
+                            )
+                        with c_seq:
+                            raw_seq = st.text_area(
+                                f"Secuencia entidad #{idx + 1} (1 letra):",
+                                value="",
+                                placeholder="MKTAYIAKQRQISFVKSHF...",
+                                height=95,
+                                key=f"hpc_chain_seq_{idx}"
+                            )
+                        clean_ids = [x.strip().upper() for x in raw_ids.split(",") if x.strip()]
+                        clean_seq = "".join(raw_seq.split()).upper()
+                        if clean_seq:
+                            protein_entries.append({
+                                "ids": clean_ids or [default_ids[idx]],
+                                "sequence": clean_seq
+                            })
+
+                # --- 2. LIGANDOS OPCIONALES (SMILES) ---
+                st.markdown("#### 2. Ligandos pequeños opcionales (Boltz-2)")
+                add_ligands = st.checkbox(
+                    "Incluir ligando(s) en el complejo (SMILES)",
+                    value=False,
+                    key="hpc_add_ligands"
+                )
+
+                ligand_entries = []
+                if add_ligands:
+                    n_ligs = st.number_input(
+                        "Número de ligandos:",
+                        min_value=1,
+                        max_value=6,
+                        value=1,
+                        step=1,
+                        key="hpc_n_ligs"
+                    )
+                    default_lig_ids = ["L", "M", "N", "O", "P", "Q"]
+                    for l_idx in range(int(n_ligs)):
+                        c_lid, c_lsmi = st.columns([1, 3])
+                        with c_lid:
+                            l_id = st.text_input(
+                                f"ID ligando #{l_idx + 1}:",
+                                value=default_lig_ids[l_idx] if l_idx < len(default_lig_ids) else f"L{l_idx + 1}",
+                                key=f"hpc_lig_id_{l_idx}"
+                            ).strip().upper()
+                        with c_lsmi:
+                            l_smi = st.text_input(
+                                f"SMILES ligando #{l_idx + 1}:",
+                                value="",
+                                placeholder="CC(=O)Oc1ccccc1C(=O)O",
+                                key=f"hpc_lig_smi_{l_idx}"
+                            ).strip()
+                        if l_smi:
+                            ligand_entries.append({
+                                "id": l_id or default_lig_ids[l_idx],
+                                "smiles": l_smi
+                            })
+
+                # --- 3. PARÁMETROS SLURM ---
+                st.markdown("#### 3. Configuración del trabajo en el clúster (SLURM)")
                 col_h1, col_h2 = st.columns(2)
                 with col_h1:
                     protein_tag = st.text_input(
-                        "Nombre/ID del trabajo:", 
-                        value="protein_model", 
+                        "Nombre/ID del trabajo:",
+                        value="complex_model",
                         key="hpc_protein_tag"
                     ).strip().replace(" ", "_")
                 with col_h2:
                     hpc_partition = st.text_input(
-                        "Partición SLURM (opcional):", 
-                        value="gpu", 
+                        "Partición SLURM (opcional):",
+                        value="gpu",
                         key="hpc_partition"
                     )
-        
-                if seq_input.strip():
-                    clean_seq = "".join(seq_input.split()).upper()
-                    
+
+                # --- 4. GENERACIÓN DE ARCHIVOS ---
+                if protein_entries:
+                    # Expandir todas las cadenas individuales para conteo y FASTA
+                    expanded_chains = []
+                    for entry in protein_entries:
+                        for cid in entry["ids"]:
+                            expanded_chains.append((cid, entry["sequence"]))
+
+                    is_multimer = len(expanded_chains) > 1
+
+                    # Construir YAML multi-entidad para Boltz-2
+                    yaml_lines = ["version: 1", "sequences:"]
+                    for entry in protein_entries:
+                        if len(entry["ids"]) == 1:
+                            id_fmt = entry["ids"][0]
+                        else:
+                            id_fmt = "[" + ", ".join(entry["ids"]) + "]"
+                        yaml_lines.append("  - protein:")
+                        yaml_lines.append(f"      id: {id_fmt}")
+                        yaml_lines.append(f"      sequence: {entry['sequence']}")
+
+                    for lig in ligand_entries:
+                        safe_smi = lig["smiles"].replace("'", "''")
+                        yaml_lines.append("  - ligand:")
+                        yaml_lines.append(f"      id: {lig['id']}")
+                        yaml_lines.append(f"      smiles: '{safe_smi}'")
+
+                    boltz_yaml = "\n".join(yaml_lines) + "\n"
+
                     st.markdown("---")
                     st.markdown("#### 📦 Archivos listos para descargar y ejecutar en tu HPC:")
-                    
+
+                    # Vista previa del YAML generado
+                    with st.expander("👁️ Vista previa del archivo `.yaml` (Boltz-2)", expanded=True):
+                        st.code(boltz_yaml, language="yaml")
+
                     # --- 1. CONFIGURACIÓN PARA BOLTZ-2 ---
-        
-                    st.markdown("##### 1. Boltz-2 (Formato YAML + Script SLURM)")
-                    boltz_yaml = f"version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: {clean_seq}\n"
-                    
+                    st.markdown("##### 1. Boltz-2 (Formato YAML multi-entidad + Script SLURM)")
                     boltz_slurm = f"""#!/bin/bash
 #SBATCH --job-name=boltz_{protein_tag}
 #SBATCH --partition={hpc_partition}
@@ -3101,11 +3393,17 @@ exit $EXIT_CODE
                             mime="text/x-sh",
                             width='stretch'
                         )
-        
+
                     # --- 2. CONFIGURACIÓN PARA ALPHAFOLD2 ---
-                    st.markdown("##### 2. AlphaFold2 (FASTA + Script SLURM)")
-                    af2_fasta = f">{protein_tag}\n{clean_seq}\n"
-                    
+                    af2_preset = "multimer" if is_multimer else "monomer"
+                    st.markdown(f"##### 2. AlphaFold2 (FASTA + Script SLURM · modo `{af2_preset}`)")
+                    if ligand_entries:
+                        st.caption("⚠️ Nota: AlphaFold2 solo modela cadenas proteicas; los ligandos SMILES se omiten en su FASTA.")
+
+                    af2_fasta = "".join(
+                        f">{protein_tag}_chain_{cid}\n{seq}\n" for cid, seq in expanded_chains
+                    )
+
                     af2_slurm = f"""#!/bin/bash
 #SBATCH --job-name=af2_{protein_tag}
 #SBATCH --partition={hpc_partition}
@@ -3115,18 +3413,15 @@ exit $EXIT_CODE
 #SBATCH --output=af2_{protein_tag}_%j.log
 
 # --- CARGAR EL MÓDULO DE ALPHAFOLD2 ---
-# (Consulta el nombre exacto con 'module avail', suele ser 'alphafold' o 'alphafold2')
 module load AlphaFold/2.3.1-foss-2022a
 
-echo "Iniciando AlphaFold2 para {protein_tag}..."
+echo "Iniciando AlphaFold2 ({af2_preset}) para {protein_tag}..."
 
-# Nota: Dependiendo de cómo empaquete el HPC AlphaFold, 
-# el comando puede ser 'run_alphafold.py' directo o un wrapper del sistema.
-run_alphafold.py \
-  --fasta_paths={protein_tag}.fasta \
-  --output_dir=./output_af2 \
-  --max_template_date=2025-01-01 \
-  --model_preset=monomer \
+run_alphafold.py \\
+  --fasta_paths={protein_tag}.fasta \\
+  --output_dir=./output_af2 \\
+  --max_template_date=2025-01-01 \\
+  --model_preset={af2_preset} \\
   --use_gpu_relax=True
 
 echo "¡Completado!"
@@ -3148,7 +3443,7 @@ echo "¡Completado!"
                             mime="text/x-sh",
                             width='stretch'
                         )
-        
+
                     # --- 3. CONFIGURACIÓN PARA ROSETTA ---
                     st.markdown("##### 3. Rosetta (Flags para Modelado/Relajación + SLURM)")
                     rosetta_flags = (
@@ -3167,13 +3462,10 @@ echo "¡Completado!"
 #SBATCH --output=rosetta_{protein_tag}_%j.log
 
 # --- CARGAR EL MÓDULO DE ROSETTA ---
-# (Ej: module load rosetta o module load rosetta/3.14)
 module load Rosetta/3.15
 
 echo "Ejecutando protocolo Relax de Rosetta..."
 
-# El nombre del binario puede variar ligeramente según la compilación de tu HPC 
-# (ej. relax.default.linuxgccrelease o relax.mpi.linuxgccrelease)
 relax.default.linuxgccrelease @rosetta_{protein_tag}.flags
 
 echo "¡Completado!"
@@ -3196,7 +3488,195 @@ echo "¡Completado!"
                             width='stretch'
                         )
                 else:
-                    st.warning("⚠️ Introduce una secuencia de aminoácidos arriba para generar los archivos de configuración.")
+                    st.warning("⚠️ Introduce al menos una secuencia de aminoácidos arriba para generar los archivos de configuración.")
+                    
+                    
+            elif input_method == "Auditor de Confianza IA (Boltz-2 / AlphaFold 3)":
+                st.markdown("### 🛡️ Auditor de Confianza IA (Boltz-2 / AlphaFold 3)")
+                st.info(
+                    "Sube el modelo predicho (`.cif` o `.pdb`) y su archivo de métricas (`confidence_*.json` o "
+                    "`summary_confidences_*.json`) devueltos por Lusitania para evaluar pTM, ipTM, pLDDT del ligando "
+                    "y visualizar la confianza estructural."
+                )
+
+                c_ai1, c_ai2 = st.columns(2)
+                with c_ai1:
+                    up_ai_struct = st.file_uploader(
+                        "1. Estructura predicha (.cif / .pdb):",
+                        type=["cif", "mmcif", "pdb"],
+                        key="ai_audit_struct"
+                    )
+                with c_ai2:
+                    up_ai_json = st.file_uploader(
+                        "2. Archivo de confianza (.json, opcional):",
+                        type=["json"],
+                        key="ai_audit_json"
+                    )
+
+                if up_ai_struct is not None:
+                    try:
+                        norm_pdb, plddt_info = load_ai_structure_and_plddt(
+                            up_ai_struct.name, up_ai_struct.getvalue()
+                        )
+                        json_metrics = {}
+                        if up_ai_json is not None:
+                            json_metrics = parse_ai_confidence_json(
+                                up_ai_json.getvalue().decode("utf-8", errors="ignore")
+                            )
+                            
+
+                        # Detectar si es un complejo multi-entidad (más de 1 cadena proteica o presencia de ligandos/iones)
+                        n_chains_total = len(plddt_info["per_chain"])
+                        has_ligands = plddt_info["n_lig_res"] > 0
+                        is_complex = (n_chains_total > 1) or has_ligands
+
+                        # --- TARJETAS DE MÉTRICAS CLAVE ---
+                        st.markdown("#### 📊 Indicadores de Calidad Estructural")
+                        m1, m2, m3, m4 = st.columns(4)
+
+                        ptm_val = json_metrics.get("ptm")
+                        iptm_val = json_metrics.get("iptm")
+                        lig_iptm = json_metrics.get("ligand_iptm")
+                        prot_plddt = plddt_info.get("prot_plddt_mean")
+                        lig_plddt = plddt_info.get("lig_plddt_mean")
+
+                        m1.metric(
+                            "pTM (Plegamiento global)",
+                            f"{ptm_val:.3f}" if ptm_val is not None else "—",
+                            delta="Excelente (>0.8)" if (ptm_val and ptm_val >= 0.8) else (
+                                "Fiable (>0.5)" if (ptm_val and ptm_val >= 0.5) else ("Bajo (<0.5)" if ptm_val is not None else None)
+                            ),
+                            delta_color="normal" if (ptm_val and ptm_val >= 0.5) else "inverse"
+                        )
+
+                        if is_complex and iptm_val is not None:
+                            m2.metric(
+                                "ipTM (Interfaz)",
+                                f"{iptm_val:.3f}",
+                                delta="Alta (>0.8)" if iptm_val >= 0.8 else ("Moderada (0.6–0.8)" if iptm_val >= 0.6 else "Baja (<0.6)"),
+                                delta_color="normal" if iptm_val >= 0.8 else ("off" if iptm_val >= 0.6 else "inverse")
+                            )
+                        else:
+                            m2.metric(
+                                "ipTM (Interfaz)",
+                                "N/A (Monómero)",
+                                delta="Sin interfaz entre cadenas",
+                                delta_color="off"
+                            )
+
+                        m3.metric(
+                            "pLDDT medio (Proteína)",
+                            f"{prot_plddt:.1f}" if prot_plddt is not None else "—",
+                            delta=f"{plddt_info['bands']['very_high']}% >90" if prot_plddt else None
+                        )
+                        m4.metric(
+                            "pLDDT medio (Ligando)",
+                            f"{lig_plddt:.1f}" if lig_plddt is not None else "Sin ligando",
+                            delta=f"lig-ipTM: {lig_iptm:.3f}" if (has_ligands and lig_iptm is not None) else (
+                                "Alta (>85)" if (lig_plddt and lig_plddt >= 85) else ("Revisar (<85)" if lig_plddt else None)
+                            ),
+                            delta_color="normal" if (lig_plddt and lig_plddt >= 85) else ("off" if not has_ligands else "inverse")
+                        )
+
+                        # Diagnóstico rápido interpretado (diferenciando monómero vs complejo)
+                        if not is_complex:
+                            if ptm_val is not None and ptm_val >= 0.80:
+                                st.success(
+                                    f"✅ **Monómero de muy alta confianza (pTM = {ptm_val:.3f}, pLDDT medio = {prot_plddt:.1f}):** "
+                                    "Plegamiento global sólido y apto para usar como receptor en docking molecular (Pestaña 3) o dinámica molecular."
+                                )
+                            elif ptm_val is not None and ptm_val >= 0.50:
+                                st.info(
+                                    f"ℹ️ **Monómero con plegamiento global fiable (pTM = {ptm_val:.3f}):** "
+                                    "Revisa en el visor 3D que las regiones flexibles (amarillo/naranja) no afecten al bolsillo de unión."
+                                )
+                            elif ptm_val is not None:
+                                st.warning(
+                                    f"⚠️ **Monómero con pTM bajo ({ptm_val:.3f}):** "
+                                    "Posible incertidumbre en la orientación relativa entre dominios o regiones desordenadas extensas."
+                                )
+                        elif iptm_val is not None:
+                            if iptm_val >= 0.80:
+                                st.success("✅ **Interfaz de alta confianza (ipTM ≥ 0.80):** La geometría de unión entre subunidades/ligando es sólida para análisis de interacciones o dinámica molecular.")
+                            elif iptm_val >= 0.60:
+                                st.warning("⚠️ **Interfaz de confianza intermedia (0.60 ≤ ipTM < 0.80):** Conviene validar la pose mediante redocking con AutoDock Vina o relajación con dinámica molecular.")
+                            else:
+                                st.error("❌ **Interfaz de baja confianza (ipTM < 0.60):** Posible artefacto de colocación; no uses esta pose directamente sin validación experimental o docking independiente.")
+
+                        # Distribución por bandas con muestras de color idénticas al visor 3D
+                        b = plddt_info["bands"]
+                        st.markdown(
+                            f"""
+                            <div style="margin: 8px 0 12px 0; font-size: 0.95rem;">
+                                <strong>Distribución pLDDT proteína ({plddt_info['n_prot_res']} aa):</strong>&nbsp;&nbsp;
+                                <span style="display:inline-block;width:12px;height:12px;background:#0053D6;border-radius:2px;vertical-align:middle;"></span>
+                                <strong>&gt;90 (Muy alta):</strong> <code>{b['very_high']}%</code> &nbsp;·&nbsp;
+                                <span style="display:inline-block;width:12px;height:12px;background:#65CBF3;border-radius:2px;vertical-align:middle;"></span>
+                                <strong>70–90 (Confiable):</strong> <code>{b['confident']}%</code> &nbsp;·&nbsp;
+                                <span style="display:inline-block;width:12px;height:12px;background:#FFDB13;border-radius:2px;vertical-align:middle;"></span>
+                                <strong>50–70 (Baja):</strong> <code>{b['low']}%</code> &nbsp;·&nbsp;
+                                <span style="display:inline-block;width:12px;height:12px;background:#FF7D45;border-radius:2px;vertical-align:middle;"></span>
+                                <strong>&lt;50 (Muy baja):</strong> <code>{b['very_low']}%</code>
+                            </div>
+                            """,
+                            unsafe_allow_html=True
+                        )
+
+                        chain_rows = []
+                        chains_ptm_map = json_metrics.get("chains_ptm", {})
+                        for cid, cinfo in plddt_info["per_chain"].items():
+                            lig_str = ", ".join(f"{rn}{rnum} (pLDDT {sc})" for rn, rnum, sc in cinfo["ligands"]) or "—"
+                            chain_rows.append({
+                                "Cadena": cid,
+                                "Residuos aa": cinfo["n_res"],
+                                "pLDDT medio proteína": cinfo["prot_mean"] if cinfo["prot_mean"] is not None else "—",
+                                "pTM cadena": round(chains_ptm_map[cid], 3) if cid in chains_ptm_map else "—",
+                                "Ligandos / Heteroátomos": lig_str,
+                            })
+                        if chain_rows:
+                            st.dataframe(chain_rows, hide_index=True, width='stretch')
+
+                        # --- VISOR 3D EN ESCALA ALPHAFOLD ---
+                        st.markdown("#### 👁️ Mapa 3D de Confianza (Escala AlphaFold / Boltz)")
+                        v_c1, v_c2 = st.columns(2)
+                        with v_c1:
+                            ai_show_lig = st.checkbox("Mostrar ligando en sticks (coloreado por pLDDT)", value=True, key="ai_show_lig")
+                        with v_c2:
+                            ai_spin = st.checkbox("Rotación automática", value=False, key="ai_spin")
+
+                        ai_view = build_af_confidence_view(norm_pdb, show_ligand=ai_show_lig, spin=ai_spin)
+                        showmol(ai_view, height=520, width=700)
+
+                        # --- ACCIONES: DESCARGAR PDB NORMALIZADO O ENVIAR AL FLUJO DE BIODOCK ---
+                        st.markdown("#### 🚀 Continuar flujo en BioDock Studio")
+                        act1, act2 = st.columns(2)
+                        base_ai_name = safe_name(up_ai_struct.name.rsplit(".", 1)[0], "ai_model")
+
+                        with act1:
+                            st.download_button(
+                                "📥 Descargar modelo convertido a .pdb (pLDDT en B-factor)",
+                                data=norm_pdb.encode("utf-8"),
+                                file_name=f"{base_ai_name}_plddt.pdb",
+                                mime="text/plain",
+                                width='stretch',
+                                key="ai_dl_pdb"
+                            )
+                        with act2:
+                            if st.button(
+                                "🧬 Cargar como estructura activa (Visor / Docking / DM)",
+                                type="primary",
+                                width='stretch',
+                                key="ai_load_active"
+                            ):
+                                st.session_state["raw_pdb"] = norm_pdb
+                                st.session_state["pdb_name"] = base_ai_name
+                                st.session_state["molecule_title"] = f"Modelo IA ({up_ai_struct.name})"
+                                st.session_state.pop("rec_prep", None)
+                                st.success("Modelo cargado en BioDock Studio. Cambia arriba a 'Código PDB' o 'Subir archivo' para usar el panel de limpieza.")
+                                st.rerun()
+
+                    except Exception as e:
+                        st.error(f"No se pudo auditar el modelo IA: {e}")
             
 
         if not has_pdb:
