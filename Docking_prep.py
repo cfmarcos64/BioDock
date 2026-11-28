@@ -3003,7 +3003,7 @@ with tab1:
             
             elif input_method == "Secuencia de aminoácidos (Generar scripts para HPC)":
                 st.markdown("### 🧬 Generador de Configuración para Superordenador (HPC)")
-                st.info("Introduce tu secuencia para empaquetarla en los formatos nativos de AlphaFold2, Boltz-1 y Rosetta junto con sus scripts de SLURM.")
+                st.info("Introduce tu secuencia para empaquetarla en los formatos nativos de AlphaFold2, Boltz-2 y Rosetta junto con sus scripts de SLURM.")
                 
                 seq_input = st.text_area(
                     "Pega la secuencia de aminoácidos (código de una letra):",
@@ -3033,50 +3033,61 @@ with tab1:
                     st.markdown("---")
                     st.markdown("#### 📦 Archivos listos para descargar y ejecutar en tu HPC:")
                     
-                    # --- 1. CONFIGURACIÓN PARA BOLTZ-1 ---
+                    # --- 1. CONFIGURACIÓN PARA BOLTZ-2 ---
         
-                    st.markdown("##### 1. Boltz-1 (Formato YAML + Script SLURM)")
+                    st.markdown("##### 1. Boltz-2 (Formato YAML + Script SLURM)")
                     boltz_yaml = f"version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: {clean_seq}\n"
                     
                     boltz_slurm = f"""#!/bin/bash
 #SBATCH --job-name=boltz_{protein_tag}
 #SBATCH --partition={hpc_partition}
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --time=08:00:00
 #SBATCH --output=boltz_{protein_tag}_%j.log
 
-# --- CARGAR EL MÓDULO DEL HPC ---
+# --- 1. CARGAR ANACONDA Y TU ENTORNO BOLTZ-2 ---
 module purge
-module load Boltz-1/0.4.1-foss-2023a
+module load anaconda/anaconda3-26
+eval "$(conda shell.bash hook)"
+conda activate boltz_env
 
+# --- 2. PREPARAR DIRECTORIO DE TRABAJO EN TU ESPACIO DISPONIBLE ---
 config_file={protein_tag}.yaml
-export SCRATCH_DIR=/scratch/${{USER}}/${{SLURM_JOB_ID}}
-mkdir -p ${{SCRATCH_DIR}}
-cp ${{SLURM_SUBMIT_DIR}}/${{config_file}} ${{SCRATCH_DIR}}/
-cd ${{SCRATCH_DIR}}
+WORK_DIR="${{SLURM_SUBMIT_DIR}}/tmp_${{SLURM_JOB_ID}}"
+mkdir -p "${{WORK_DIR}}"
+mkdir -p "$HOME/Boltz/boltz_cache"
+cp "${{SLURM_SUBMIT_DIR}}/${{config_file}}" "${{WORK_DIR}}/"
+cd "${{WORK_DIR}}"
 
 echo "Host: $(hostname)"; which boltz; nvidia-smi
 
-boltz predict ${{config_file}} \\
+# --- 3. EJECUTAR BOLTZ-2 ---
+# Se añade --no_kernels para evitar conflictos con cuequivariance en CUDA 12.1
+boltz predict "${{config_file}}" \\
     --accelerator gpu \\
+    --devices 1 \\
     --use_msa_server \\
-    --cache $HOME/Boltz/boltz_cache \\
-    --out_dir ${{SCRATCH_DIR}}/out \\
+    --no_kernels \\
+    --cache "$HOME/Boltz/boltz_cache" \\
+    --out_dir "${{WORK_DIR}}/out" \\
     > boltz_run.log 2>&1
+
 EXIT_CODE=$?
 echo "Código de salida: $EXIT_CODE"
 cat boltz_run.log
 
-cp -av ${{SCRATCH_DIR}}/out ${{SCRATCH_DIR}}/boltz_run.log ${{SLURM_SUBMIT_DIR}}/
-cd ${{SLURM_SUBMIT_DIR}}
-rm -rf ${{SCRATCH_DIR}}
+# --- 4. RECUPERAR RESULTADOS Y LIMPIAR TEMPORAL ---
+cp -av "${{WORK_DIR}}/out" "${{WORK_DIR}}/boltz_run.log" "${{SLURM_SUBMIT_DIR}}/"
+cd "${{SLURM_SUBMIT_DIR}}"
+rm -rf "${{WORK_DIR}}"
 exit $EXIT_CODE
 """
                     col_b1, col_b2 = st.columns(2)
                     with col_b1:
                         st.download_button(
-                            label="📥 Descargar `config.yaml` (Boltz-1)",
+                            label="📥 Descargar `config.yaml` (Boltz-2)",
                             data=boltz_yaml,
                             file_name=f"{protein_tag}.yaml",
                             mime="text/yaml",
