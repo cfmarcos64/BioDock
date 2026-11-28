@@ -6,7 +6,9 @@ stmol
 ipython_genutils      # stmol importa ipywidgets, que lo necesita
 numpy
 pandas
-scipy                 # RMSD de respaldo y utilidades
+scipy   
+matplotlib            # Gráficas de trayectorias .xvg (Pestaña 7)
+              # RMSD de respaldo y utilidades
 
 # --- Preparación de ligandos y receptor ---
 rdkit
@@ -18,13 +20,6 @@ pdb2pqr               # incluye PROPKA
 # --- Interacciones (PLIP) ---
 plip
 
-# --- Docking: el paquete `vina` solo tiene ruedas para Linux y Python <= 3.12 ---
-vina; sys_platform == "linux" and python_version < "3.13"
-
-# --- GROMACS: parametrizar ligandos (GAFF2). acpype necesita además AmberTools (conda install -c conda-forge ambertools);
-#     sin él la app igual genera el paquete y el script lo parametrizará donde corras GROMACS ---
-acpype
-
-# --- Opcional: exportar la sesión .pse de PyMOL. Descomenta si quieres el .pse real
-# (si falla la instalación, la app entrega un script .pml en su lugar) ---
+# --- Opcional: exportar la sesión .pse de PyMOL en local ---
+# (en Streamlit Cloud no hay PyMOL; la app entrega un ZIP con el script .pml)
 # pymol-open-source>=3.0.0a0

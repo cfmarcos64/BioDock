@@ -1,7 +1,4 @@
-libboost-all-dev
-libopenbabel-dev
 openbabel
-swig
-build-essential
-cmake
-python3-dev
+libopenbabel-dev
+libxrender1
+libxext6
