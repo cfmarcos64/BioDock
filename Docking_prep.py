@@ -2696,7 +2696,7 @@ Requisitos: OpenMM (conda install -c conda-forge openmm openmmforcefields openff
     return files
 
 
-# --- ANÁLISIS DE TRAYECTORIAS GROMACS (.xvg) ---
+# --- ANÁLISIS DE TRAYECTORIAS GROMACS / OPENMM (.xvg) ---
 
 def parse_xvg(text):
     """Lee un archivo .xvg de GROMACS/Grace y extrae metadatos, leyendas y columnas numéricas."""
@@ -4559,7 +4559,7 @@ exit 0
                 st.caption("Los ajustes han cambiado: pulsa de nuevo «Generar paquete OpenMM».")
 
 with tab7:
-        st.markdown("### 📉 Visor y Analizador de Trayectorias GROMACS (`.xvg`)")
+        st.markdown("### 📉 Visor y Analizador de Trayectorias GROMACS / OPENMM (`.xvg`)")
         st.caption("Sube los archivos `.xvg` generados por GROMACS (`rmsd_protein.xvg`, `rmsd_ligand.xvg`, "
                    "`rmsf.xvg`, `gyrate.xvg`, `hbond.xvg`, energía, temperatura...) para visualizar gráficas, "
                    "calcular medias ± SD en fase estacionaria y exportar figuras listas para publicación.")
