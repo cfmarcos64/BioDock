@@ -2549,7 +2549,7 @@ try:
     traj_dry[0].save_pdb('md_dry.pdb')
     traj_dry.save_xtc('md_dry.xtc')
 
-    time_ns = traj.time / 1000.0  # ps -> ns
+    time_ns = np.arange(traj.n_frames) * ({p['out_ps']} / 1000.0)
 
     def write_xvg(filename, title, xlabel, ylabel, x_vals, y_vals, legend="Serie 1"):
         with open(filename, 'w') as fh:
