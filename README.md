@@ -10,7 +10,7 @@ La aplicación organiza el flujo completo de bioinformática estructural en **7 
 
 1. **👁️ Visor 3D & Preparación**
    * Descarga directa de estructuras desde **RCSB PDB** por código de 4 letras o carga de archivos `.pdb` locales.
-   * Generador de archivos de entrada y scripts **SLURM** a partir de secuencia primaria para predicción y relajación estructural en HPC (**Boltz-1**, **AlphaFold2** y **Rosetta**).
+   * Generador de archivos de entrada y scripts **SLURM** a partir de secuencia primaria para predicción y relajación estructural en HPC (**Boltz-2**, **AlphaFold2** y **Rosetta**).
    * Limpieza interactiva de cadenas, moléculas de agua (`HOH`), iones y selección granular de cofactores/heterogénos retenidos.
    * Visualización 3D interactiva (`py3Dmol` / `stmol`) con estilos *Cartoon*, *Surface*, *Sticks*, coloreado por estructura secundaria, factor B o propiedades fisicoquímicas, detección de bolsillo catalítico y análisis de interacciones no covalentes mediante **PLIP** (con diagrama 2D vectorial `.svg` estilo LigPlot y exportación de scripts `.pml` / sesiones `.pse` para **PyMOL**).
 
@@ -54,8 +54,8 @@ sudo apt-get update && sudo apt-get install -y openbabel libopenbabel-dev libxre
 ### 2. Entorno Python (Conda o venv)
 
 ```bash
-git clone https://github.com/tu-usuario/biodock-studio.git
-cd biodock-studio
+git clone https://github.com/cfmarcos64/BioDock.git
+cd BioDock
 
 conda create -n biodock python=3.11 -y
 conda activate biodock
@@ -70,12 +70,9 @@ streamlit run Docking_prep.py
 
 ---
 
-## ☁️ Despliegue en Streamlit Community Cloud
+## ☁️ Ejecución en Streamlit Community Cloud
 
-El repositorio incluye los archivos necesarios para desplegarse directamente en **Streamlit Cloud**:
-* `Docking_prep.py`: Script principal de la aplicación.
-* `requirements.txt`: Dependencias de Python (`streamlit`, `biopython`, `py3Dmol`, `stmol`, `rdkit`, `openbabel-wheel`, `meeko`, `pdb2pqr`, `plip`, `matplotlib`, `numpy`, `pandas`, `scipy`).
-* `packages.txt`: Paquetes de sistema Debian/Ubuntu (`openbabel`, `libopenbabel-dev`, `libxrender1`, `libxext6`).
+Abrir directamente en **Streamlit Cloud**: https://biodock-studio.streamlit.app/
 
 > **Nota sobre ejecución híbrida (Web + HPC):** Las tareas intensivas de cómputo (predicción estructural con Boltz-1/AlphaFold2, docking con AutoDock Vina y simulaciones de dinámica molecular con GROMACS/OpenMM) están diseñadas para delegarse a un clúster **SLURM** mediante los paquetes `.zip` y scripts `.sh` generados por la aplicación, analizando posteriormente los resultados de vuelta en las pestañas 4 y 7.
 
@@ -83,5 +80,12 @@ El repositorio incluye los archivos necesarios para desplegarse directamente en 
 
 ## 📄 Autoría y Licencia
 
-Desarrollado por **Carlos Fernández**.  
-Uso académico y de investigación en bioinformática estructural y diseño de fármacos asistido por ordenador.
+This project is licensed under the CC BY-NC-SA 4.0 Licence. See the [LICENSE](LICENCIA) file for further details.
+
+---
+
+## 👤 Author & Contact
+* **Created by**: Carlos Fernández Marcos
+* **Institution**: Universidad de Extremadura (University of Extremadura, Spain)
+* **GitHub**: [@cfmarcos64](https://github.com/cfmarcos64)
+* **Email**: cfmarcos@unex.es
