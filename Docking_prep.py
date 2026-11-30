@@ -1818,141 +1818,253 @@ def build_batch_vina_package(
     num_modes=9,
     max_concurrent=20,
 ):
-    """
-    Construye un paquete ZIP para cribado virtual masivo en HPC mediante SLURM Job Array:
-      - receptor.pdbqt (si está disponible)
-      - config.txt (sin ligand/out, compatible con --ligand / --out por tarea)
-      - ligands/<nombre>.pdbqt
-      - ligands_list.txt
-      - run_vina_hpc.sh (Job Array + scratch + resumen automático)
-      - summarize_vina.py (genera ranking_vina.csv)
-    """
-    n_ligs = len(ok_ligands)
+    """Genera un paquete ZIP portátil para cribado virtual con AutoDock Vina (Local y SLURM)."""
     cx, cy, cz = box_center
     sx, sy, sz = box_size
-    rec_fname = f"{pdb_name}_receptor.pdbqt"
+    n_ligs = len(ok_ligands)
+    rec_file = f"{pdb_name}_receptor.pdbqt"
 
-    config_txt = (
-        f"receptor = {rec_fname}\n\n"
+    # 1. Archivo de configuración maestro (única fuente de verdad para local y HPC)
+    vina_config_txt = (
+        f"receptor = {rec_file}\n\n"
         f"center_x = {cx:.3f}\n"
         f"center_y = {cy:.3f}\n"
-        f"center_z = {cz:.3f}\n"
+        f"center_z = {cz:.3f}\n\n"
         f"size_x = {sx:.1f}\n"
         f"size_y = {sy:.1f}\n"
         f"size_z = {sz:.1f}\n\n"
         f"exhaustiveness = {int(exhaustiveness)}\n"
         f"num_modes = {int(num_modes)}\n"
-        f"cpu = 4\n"
     )
 
-    lig_names = [x["name"] for x in ok_ligands]
-    ligands_list_txt = "\n".join(lig_names) + "\n"
+    # 2. Ligandos y lista ordenada
+    lig_names = []
+    files = {"vina_config.txt": vina_config_txt}
+    if receptor_pdbqt:
+        files[rec_file] = receptor_pdbqt
 
-    array_spec = f"1-{n_ligs}%{min(n_ligs, int(max_concurrent))}" if max_concurrent > 0 else f"1-{n_ligs}"
+    used_names = set()
+    for idx, lig in enumerate(ok_ligands, 1):
+        base = safe_name(lig.get("name") or f"lig_{idx}")
+        if base in used_names:
+            base = f"{base}_{idx}"
+        used_names.add(base)
+        lig_names.append(base)
+        files[f"ligands/{base}.pdbqt"] = lig["pdbqt"]
 
+    files["ligands_list.txt"] = "\n".join(lig_names) + "\n"
+
+    # 3. Script unificado en Python: ejecuta en PC local y resume resultados (Local y HPC)
+    run_vina_py = f'''#!/usr/bin/env python3
+"""
+Orquestador multiplataforma para AutoDock Vina — Generado por BioDock Studio
+Uso:
+  python run_vina.py              # Ejecuta el cribado completo en PC local y genera ranking_vina.csv
+  python run_vina.py --cpu 4      # Limita el número de hilos de CPU en local
+  python run_vina.py --summarize  # Solo recopila resultados existentes (usado también por SLURM)
+"""
+import argparse
+import csv
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def parse_best_affinity(pdbqt_path: Path):
+    """Extrae la mejor afinidad (kcal/mol) de la línea REMARK VINA RESULT."""
+    if not pdbqt_path.exists():
+        return None
+    with pdbqt_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if line.startswith("REMARK VINA RESULT:"):
+                parts = line.split()
+                if len(parts) >= 4:
+                    try:
+                        return float(parts[3])
+                    except ValueError:
+                        return None
+    return None
+
+
+def summarize_results(lig_names, results_dir: Path, out_csv: Path):
+    rows = []
+    for name in lig_names:
+        out_file = results_dir / f"{{name}}_out.pdbqt"
+        aff = parse_best_affinity(out_file)
+        rows.append((name, aff, out_file.name if out_file.exists() else "MISSING"))
+
+    rows.sort(key=lambda r: (r[1] is None, r[1] if r[1] is not None else 0.0))
+
+    with out_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Rank", "Ligand", "Affinity_kcal_mol", "Output_File"])
+        for rank, (name, aff, fname) in enumerate(rows, 1):
+            aff_str = f"{{aff:.3f}}" if aff is not None else "N/A"
+            writer.writerow([rank, name, aff_str, fname])
+
+    ok_count = sum(1 for r in rows if r[1] is not None)
+    print(f"\\n[OK] Resumen guardado en {{out_csv}} ({{ok_count}}/{{len(lig_names)}} ligandos completados).")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Cribado virtual con AutoDock Vina")
+    parser.add_argument("--cpu", type=int, default=max(1, (os.cpu_count() or 2) - 1),
+                        help="Núcleos de CPU por ligando en local (por defecto: todos menos 1)")
+    parser.add_argument("--vina-bin", default="vina", help="Ruta o comando del ejecutable vina")
+    parser.add_argument("--summarize", action="store_true",
+                        help="Solo genera ranking_vina.csv a partir de results/")
+    args = parser.parse_args()
+
+    list_file = Path("ligands_list.txt")
+    if not list_file.exists():
+        sys.exit("Error: No se encuentra ligands_list.txt en el directorio actual.")
+
+    lig_names = [line.strip() for line in list_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    results_dir = Path("results")
+    results_dir.mkdir(exist_ok=True)
+
+    if args.summarize:
+        summarize_results(lig_names, results_dir, Path("ranking_vina.csv"))
+        return
+
+    vina_exe = shutil.which(args.vina_bin) or args.vina_bin
+    if not shutil.which(vina_exe) and not Path(vina_exe).exists():
+        # Buscar vina.exe o vina_1.2.*_win.exe en la carpeta actual y rutas estándar de Windows
+        local_exes = sorted(Path(".").glob("vina*.exe"), reverse=True)
+        std_paths = [
+            Path(r"C:\Program Files (x86)\The Scripps Research Institute\Vina\vina.exe"),
+            Path(r"C:\Program Files\The Scripps Research Institute\Vina\vina.exe"),
+        ]
+        candidates = local_exes + std_paths
+        found = next((c for c in candidates if c.exists()), None)
+        if found:
+            vina_exe = str(found.resolve())
+            print(f"[INFO] Usando ejecutable detectado: {{vina_exe}}")
+        else:
+            sys.exit(
+                f"Error: No se encontró '{{args.vina_bin}}' en el PATH ni en la carpeta actual.\\n"
+                f"Coloca vina.exe (o vina_1.2.7_win.exe) en esta carpeta o usa --vina-bin RUTA."
+            )
+
+    if not Path("{rec_file}").exists():
+        sys.exit("Error: Falta el archivo del receptor '{rec_file}'.")
+
+    print(f"Iniciando cribado virtual de {{len(lig_names)}} ligandos usando {{args.cpu}} CPUs...\\n")
+    for i, name in enumerate(lig_names, 1):
+        lig_in = Path("ligands") / f"{{name}}.pdbqt"
+        lig_out = results_dir / f"{{name}}_out.pdbqt"
+        log_out = results_dir / f"{{name}}.log"
+
+        cmd = [
+            vina_exe,
+            "--config", "vina_config.txt",
+            "--ligand", str(lig_in),
+            "--out", str(lig_out),
+            "--cpu", str(args.cpu),
+        ]
+        print(f"[{{i}}/{{len(lig_names)}}] Acoplando {{name}}...", end=" ", flush=True)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        log_out.write_text(res.stdout + "\\n" + res.stderr, encoding="utf-8")
+
+        if res.returncode == 0:
+            aff = parse_best_affinity(lig_out)
+            print(f"OK ({{aff:.2f}} kcal/mol)" if aff is not None else "OK")
+        else:
+            print(f"ERROR (revisa {{log_out}})")
+
+    summarize_results(lig_names, results_dir, Path("ranking_vina.csv"))
+
+
+if __name__ == "__main__":
+    main()
+'''
+    files["run_vina.py"] = run_vina_py
+
+    # 4. Script SLURM Job Array (lee el mismo vina_config.txt)
     part_line = f"#SBATCH --partition={partition}\n" if partition else ""
-    slurm_script = f"""#!/bin/bash
-#SBATCH --job-name=vs_{pdb_name}
-{part_line}#SBATCH --array={array_spec}
+    conc = max(1, min(int(max_concurrent), n_ligs))
+    run_vina_hpc = f"""#!/usr/bin/env bash
+{part_line}#SBATCH --job-name=vina_{pdb_name}
+#SBATCH --array=1-{n_ligs}%{conc}
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=4G
+#SBATCH --mem=8G
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/vina_%A_%a.out
 #SBATCH --error=logs/vina_%A_%a.err
 
-# ==============================================================================
-# Cribado Virtual Masivo (SLURM Job Array) generado por BioDock Studio
-# Uso:
-#   mkdir -p logs results
-#   sbatch run_vina_hpc.sh
-# Al terminar todas las tareas, ejecuta:
-#   python3 summarize_vina.py
-# ==============================================================================
-
 set -euo pipefail
-mkdir -p "${{SLURM_SUBMIT_DIR}}/logs" "${{SLURM_SUBMIT_DIR}}/results"
 
-module purge
-module load AutoDock-Vina/1.1.2-linux_x86
+mkdir -p results logs
 
-# Obtener el ligando correspondiente a este índice del Job Array
-LIG_NAME=$(sed -n "${{SLURM_ARRAY_TASK_ID}}p" "${{SLURM_SUBMIT_DIR}}/ligands_list.txt")
-if [ -z "${{LIG_NAME}}" ]; then
-  echo "No hay ligando para SLURM_ARRAY_TASK_ID=${{SLURM_ARRAY_TASK_ID}}"
-  exit 1
+# Cargar módulo de AutoDock Vina (ajusta según tu clúster si es necesario)
+if command -v module &> /dev/null; then
+    module purge
+    module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || module load autodock-vina 2>/dev/null || true
 fi
 
-RECEPTOR="{rec_fname}"
-CONFIG="config.txt"
-LIG_FILE="${{LIG_NAME}}.pdbqt"
-OUT_FILE="${{LIG_NAME}}_out.pdbqt"
-LOG_FILE="${{LIG_NAME}}.log"
+LIG_NAME=$(sed -n "${{SLURM_ARRAY_TASK_ID}}p" ligands_list.txt)
+if [ -z "${{LIG_NAME}}" ]; then
+    echo "No se encontró ligando para la tarea ${{SLURM_ARRAY_TASK_ID}}"
+    exit 1
+fi
 
-# Espacio temporal en /scratch del nodo de cómputo
-export SCRATCH_DIR="/scratch/${{USER}}/${{SLURM_JOB_ID}}_${{SLURM_ARRAY_TASK_ID}}"
+SCRATCH_DIR="/scratch/${{USER}}/${{SLURM_ARRAY_JOB_ID}}_${{SLURM_ARRAY_TASK_ID}}"
 mkdir -p "${{SCRATCH_DIR}}"
 trap 'rm -rf "${{SCRATCH_DIR}}"' EXIT
 
-cp "${{SLURM_SUBMIT_DIR}}/${{RECEPTOR}}" "${{SCRATCH_DIR}}/"
-cp "${{SLURM_SUBMIT_DIR}}/${{CONFIG}}" "${{SCRATCH_DIR}}/"
-cp "${{SLURM_SUBMIT_DIR}}/ligands/${{LIG_FILE}}" "${{SCRATCH_DIR}}/"
-
+cp "{rec_file}" vina_config.txt "ligands/${{LIG_NAME}}.pdbqt" "${{SCRATCH_DIR}}/"
 cd "${{SCRATCH_DIR}}"
 
-echo "[$(date)] Tarea ${{SLURM_ARRAY_TASK_ID}}/{n_ligs}: acoplando ${{LIG_NAME}} en $(hostname)"
-time vina \\
-  --config "${{CONFIG}}" \\
-  --ligand "${{LIG_FILE}}" \\
-  --out "${{OUT_FILE}}" \\
-  --cpu "${{SLURM_CPUS_PER_TASK:-4}}" \\
-  > "${{LOG_FILE}}" 2>&1
+vina --config vina_config.txt \\
+     --ligand "${{LIG_NAME}}.pdbqt" \\
+     --out "${{LIG_NAME}}_out.pdbqt" \\
+     --cpu "${{SLURM_CPUS_PER_TASK:-4}}" > "${{LIG_NAME}}.log" 2>&1
 
-cp "${{OUT_FILE}}" "${{LOG_FILE}}" "${{SLURM_SUBMIT_DIR}}/results/"
-
-# Si esta es la última tarea o ya están todos los resultados, actualizar ranking_vina.csv
-cd "${{SLURM_SUBMIT_DIR}}"
-DONE_COUNT=$(find results -maxdepth 1 -name "*_out.pdbqt" | wc -l)
-if [ "${{DONE_COUNT}}" -ge {n_ligs} ]; then
-  python3 summarize_vina.py || true
-fi
+cp "${{LIG_NAME}}_out.pdbqt" "${{LIG_NAME}}.log" "${{SLURM_SUBMIT_DIR}}/results/"
 """
+    files["run_vina_hpc.sh"] = run_vina_hpc
 
-    readme_txt = f"""# Paquete de Cribado Virtual Masivo (Batch Vina) — BioDock Studio
-
-## Contenido del paquete
-- `{rec_fname}`: Receptor preparado en formato PDBQT{" (incluido)" if receptor_pdbqt else " (**PENDIENTE**: prepáralo en la Pestaña 3 y cópialo aquí antes de lanzar SLURM)"}.
-- `config.txt`: Coordenadas de la caja de búsqueda (`center=({cx:.2f}, {cy:.2f}, {cz:.2f})`, `size=({sx:.1f}, {sy:.1f}, {sz:.1f})`).
-- `ligands/`: {n_ligs} ligandos preparados en formato `.pdbqt`.
-- `ligands_list.txt`: Lista indexada de ligandos para el Job Array de SLURM.
-- `run_vina_hpc.sh`: Script SLURM Job Array (`--array={array_spec}`).
-- `summarize_vina.py`: Script que genera `ranking_vina.csv` ordenado por afinidad (ΔG) y Ki estimada.
-
-## Ejecución en clúster SLURM (HPC)
-```bash
-mkdir -p logs results
-sbatch run_vina_hpc.sh
-```
-
-"""
-
-    files = {
-        "config.txt": config_txt,
-        "ligands_list.txt": ligands_list_txt,
-        "run_vina_hpc.sh": slurm_script,
-        "summarize_vina.py": _SUMMARIZE_VINA_PY,
-        "README.md": readme_txt,
-    }
-    if receptor_pdbqt:
-        files[rec_fname] = receptor_pdbqt
-    for item in ok_ligands:
-        files[f"ligands/{item['name']}.pdbqt"] = item["pdbqt"]
-    
+    # 5. Guía de ejecución (README.md)
+    readme_batch = (
+        f"# Cribado Virtual Multiligando con AutoDock Vina — BioDock Studio\n\n"
+        f"## Contenido del paquete\n"
+        f"- `{rec_file}`: Receptor preparado en formato PDBQT rígido.\n"
+        f"- `ligands/*.pdbqt`: {n_ligs} ligandos protonados y listos para docking.\n"
+        f"- `ligands_list.txt`: Índice ordenado de los ligandos.\n"
+        f"- `vina_config.txt`: Coordenadas de la caja y parámetros de búsqueda (compartido por local y HPC).\n"
+        f"- `run_vina.py`: Orquestador para **PC local** (Windows/Linux/macOS) y generador de tabla de resultados.\n"
+        f"- `run_vina_hpc.sh`: Script **SLURM Job Array** para ejecución paralela en clúster HPC.\n\n"
+        f"---\n\n"
+        f"## Opción A: Ejecución en PC local (Windows / Linux / macOS)\n"
+        f"1. Asegúrate de tener `vina` y `python3` instalados y accesibles en tu terminal.\n"
+        f"2. Descomprime este archivo ZIP y entra en la carpeta desde la terminal:\n"
+        f"   ```bash\n"
+        f"   python run_vina.py\n"
+        f"   ```\n"
+        f"   *(Opcional: usa `python run_vina.py --cpu 4` para fijar los núcleos por ligando).*\n"
+        f"3. Al finalizar, encontrarás todas las poses en `results/` y la tabla ordenada por afinidad en **`ranking_vina.csv`**.\n\n"
+        f"---\n\n"
+        f"## Opción B: Ejecución en clúster HPC (SLURM)\n"
+        f"1. Sube la carpeta descomprimida al clúster (p. ej. vía `scp` o `rsync`).\n"
+        f"2. Crea las carpetas de salida y envía el *Job Array* a la cola:\n"
+        f"   ```bash\n"
+        f"   mkdir -p logs results\n"
+        f"   sbatch run_vina_hpc.sh\n"
+        f"   ```\n"
+        f"3. Puedes vigilar el progreso con `squeue -u $USER`.\n"
+        f"4. Cuando finalicen todas las tareas, genera el ranking consolidado ejecutando:\n"
+        f"   ```bash\n"
+        f"   python run_vina.py --summarize\n"
+        f"   ```\n"
+        f"   Esto creará el archivo **`ranking_vina.csv`** ordenado de mejor a peor afinidad (kcal/mol).\n"
+    )
+    files["README.md"] = readme_batch
     return files
-
-
-
 
 
 # --- BOLSILLO, SESIÓN PYMOL, RMSD Y VINA ---
@@ -4233,10 +4345,8 @@ echo "¡Completado!"
                         key=f"bg_png_t1_{pdb_name}"
                     )
                     render_3d_png_capture_button(
-                        view_obj,
                         filename=f"{pdb_name}_vista3D_{bg_opt1.lower()}.png",
-                        bg_mode=bg_opt1,
-                        key=f"cap_t1_{pdb_name}"
+                        key_suffix=f"t1_{pdb_name}",
                     )
 
                 elif exp_tool1 == "ChimeraX (.cxc)":
@@ -4664,6 +4774,8 @@ with tab3:
                     dims = {'w': sx, 'h': sy, 'd': sz}
                     bv.addBox({'center': center_d, 'dimensions': dims, 'color': '#19e3c5', 'opacity': 0.10})
                     bv.addBox({'center': center_d, 'dimensions': dims, 'color': '#19e3c5', 'wireframe': True})
+                    
+                    
                     if show_prepared and lp["kind"] == "ext":
                         from rdkit.Geometry import Point3D
                         m_show = Chem.Mol(lp_mol)
@@ -4678,7 +4790,146 @@ with tab3:
                         bv.setStyle({'model': 2 if ref_pdb else 1},
                                     {'stick': {'colorscheme': 'magentaCarbon', 'radius': 0.25}})
                     bv.zoomTo()
-                    showmol(bv, height=520, width=700)
+                    # --- RENDERIZADO DEL VISOR CON TRIEDRO FIJO EN LA ESQUINA ---
+
+                    viewer_html = bv._make_html()
+                    m_var = re.search(r"var\s+(viewer_\w+)\s*=", viewer_html)
+                    viewer_var = m_var.group(1) if m_var else "null"
+                    cam_storage_key = f"biodock_cam_{pdb_name}"
+
+                    corner_axes_hud = f"""
+                    <div id="hud-axes-wrap" style="
+                        position: fixed;
+                        bottom: 14px;
+                        left: 14px;
+                        width: 112px;
+                        height: 112px;
+                        pointer-events: none;
+                        z-index: 9999;
+                        background: rgba(15, 23, 42, 0.65);
+                        border: 1px solid rgba(148, 163, 184, 0.35);
+                        border-radius: 10px;
+                    ">
+                        <canvas id="hud-axes-canvas" width="112" height="112"></canvas>
+                    </div>
+                    <script>
+                    (function() {{
+                        const canvas = document.getElementById("hud-axes-canvas");
+                        if (!canvas) return;
+                        const ctx = canvas.getContext("2d");
+                        const STORAGE_KEY = "{cam_storage_key}";
+                        let viewRestored = false;
+                        let lastSavedStr = "";
+
+                        function rotateByQuat(v, q) {{
+                            const x = v[0], y = v[1], z = v[2];
+                            const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+                            const ix =  qw * x + qy * z - qz * y;
+                            const iy =  qw * y + qz * x - qx * z;
+                            const iz =  qw * z + qx * y - qy * x;
+                            const iw = -qx * x - qy * y - qz * z;
+                            return [
+                                ix * qw + iw * -qx + iy * -qz - iz * -qy,
+                                iy * qw + iw * -qy + iz * -qx - ix * -qz,
+                                iz * qw + iw * -qz + ix * -qy - iy * -qx
+                            ];
+                        }}
+
+                        function getActiveViewer() {{
+                            if (typeof {viewer_var} !== "undefined" && {viewer_var}) return {viewer_var};
+                            if (window.$3Dmol && $3Dmol.viewers) {{
+                                const vals = Object.values($3Dmol.viewers);
+                                if (vals.length > 0) return vals[0];
+                            }}
+                            return null;
+                        }}
+
+                        function loop() {{
+                            const vObj = getActiveViewer();
+                            let q = [0, 0, 0, 1];
+
+                            if (vObj && typeof vObj.getView === "function") {{
+                                // 1. Restaurar cámara previa una sola vez tras recargar la caja
+                                if (!viewRestored) {{
+                                    try {{
+                                        const saved = window.parent.sessionStorage.getItem(STORAGE_KEY);
+                                        if (saved) {{
+                                            const parsed = JSON.parse(saved);
+                                            if (Array.isArray(parsed) && parsed.length >= 8) {{
+                                                vObj.setView(parsed);
+                                                vObj.render();
+                                            }}
+                                        }}
+                                    }} catch (e) {{}}
+                                    viewRestored = true;
+                                }}
+
+                                // 2. Leer vista actual, actualizar triedro y guardar si el usuario movió la cámara
+                                const view = vObj.getView();
+                                if (view && view.length >= 8) {{
+                                    q = [view[4], view[5], view[6], view[7]];
+                                    const viewStr = JSON.stringify(view);
+                                    if (viewStr !== lastSavedStr) {{
+                                        lastSavedStr = viewStr;
+                                        try {{
+                                            window.parent.sessionStorage.setItem(STORAGE_KEY, viewStr);
+                                        }} catch (e) {{}}
+                                    }}
+                                }}
+                            }}
+
+                            // 3. Dibujar triedro sincronizado
+                            ctx.clearRect(0, 0, canvas.width, canvas.height);
+                            const cx = 56, cy = 56, len = 34;
+
+                            const axes = [
+                                {{ label: "+X", vec: [1, 0, 0], color: "#ff4b4b" }},
+                                {{ label: "+Y", vec: [0, 1, 0], color: "#2ecc71" }},
+                                {{ label: "+Z", vec: [0, 0, 1], color: "#3b82f6" }}
+                            ].map(a => {{
+                                const r = rotateByQuat(a.vec, q);
+                                return {{ ...a, rx: r[0], ry: r[1], rz: r[2] }};
+                            }});
+
+                            axes.sort((a, b) => a.rz - b.rz);
+
+                            ctx.beginPath();
+                            ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+                            ctx.fillStyle = "#f8fafc";
+                            ctx.fill();
+
+                            axes.forEach(a => {{
+                                const ex = cx + a.rx * len;
+                                const ey = cy - a.ry * len;
+
+                                ctx.beginPath();
+                                ctx.moveTo(cx, cy);
+                                ctx.lineTo(ex, ey);
+                                ctx.strokeStyle = a.color;
+                                ctx.lineWidth = 2.6;
+                                ctx.lineCap = "round";
+                                ctx.stroke();
+
+                                ctx.beginPath();
+                                ctx.arc(ex, ey, 3.2, 0, Math.PI * 2);
+                                ctx.fillStyle = a.color;
+                                ctx.fill();
+
+                                ctx.font = "bold 11px sans-serif";
+                                ctx.fillStyle = a.color;
+                                ctx.textAlign = "center";
+                                ctx.textBaseline = "middle";
+                                ctx.fillText(a.label, cx + a.rx * (len + 13), cy - a.ry * (len + 13));
+                            }});
+
+                            requestAnimationFrame(loop);
+                        }}
+                        requestAnimationFrame(loop);
+                    }})();
+                    </script>
+                    """
+                    components.html(viewer_html + corner_axes_hud, height=520, width=700)
+                    
                     n_in = sum(len(v) for v in inside.values())
                     st.caption("🟢 Ligando cristalográfico · 🟣 Ligando externo (centrado) · "
                                "🔷 Caja y residuos dentro de ella"
@@ -4841,6 +5092,30 @@ exit 0
                             mime="text/x-sh",
                             width='stretch',
                             type="primary"
+                        )
+                    
+                    with st.expander("📖 Cómo ejecutar este cálculo (PC local vs. Clúster SLURM)"):
+                        st.markdown(
+                            f"**Archivos necesarios en la misma carpeta:**\n"
+                            f"* `{pdb_name}_receptor.pdbqt` *(descargado arriba en Receptor)*\n"
+                            f"* `{dock_name}.pdbqt` *(descargado arriba en Ligando)*\n"
+                            f"* `{pdb_name}_{dock_name}_vina_config.txt`\n\n"
+                            f"#### 1. Ejecución en PC local\n"
+                            f"Abre una terminal en la carpeta con los tres archivos y ejecuta:\n"
+                            f"* **En Linux / macOS** (con `vina` instalado en el sistema):\n"
+                            f"  ```bash\n"
+                            f"  vina --config {pdb_name}_{dock_name}_vina_config.txt\n"
+                            f"  ```\n"
+                            f"* **En Windows** (si tienes el ejecutable descargado en la misma carpeta):\n"
+                            f"  ```powershell\n"
+                            f"  .\\vina_1.2.7_win.exe --config {pdb_name}_{dock_name}_vina_config.txt\n"
+                            f"  ```\n"
+                            f"*(Opcional: añade `--cpu 4` para usar 4 núcleos. El resultado se guardará en `{dock_name}_out.pdbqt`).*\n\n"
+                            f"#### 2. Ejecución en clúster HPC (SLURM)\n"
+                            f"Sube los tres archivos junto con `run_vina_{pdb_name}_{dock_name}.sh` al clúster y envía el trabajo a la cola:\n"
+                            f"```bash\n"
+                            f"sbatch run_vina_{pdb_name}_{dock_name}.sh\n"
+                            f"```"
                         )
 
                 st.caption("Receptor y ligando cristalográfico comparten las coordenadas del PDB original. "
