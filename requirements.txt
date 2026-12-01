@@ -16,6 +16,8 @@ openbabel-wheel
 meeko
 gemmi                 # lo necesita Meeko
 pdb2pqr               # incluye PROPKA
+libxrender1
+libxext6
 
 # --- Interacciones (PLIP) ---
 plip
