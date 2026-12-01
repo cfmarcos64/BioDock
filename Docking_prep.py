@@ -2246,6 +2246,15 @@ vina --config vina_config.txt \\
      --cpu "${{SLURM_CPUS_PER_TASK:-4}}" > "${{LIG_NAME}}.log" 2>&1
 
 cp "${{LIG_NAME}}_out.pdbqt" "${{LIG_NAME}}.log" "${{SLURM_SUBMIT_DIR}}/results/"
+
+# Generar ranking_vina.csv automáticamente cuando estén todos los ligandos listos
+cd "${{SLURM_SUBMIT_DIR}}"
+TOTAL_LIGS=$(wc -l < ligands_list.txt)
+DONE_COUNT=$(find results -maxdepth 1 -name "*_out.pdbqt" | wc -l)
+
+if [ "${{DONE_COUNT}}" -ge "${{TOTAL_LIGS}}" ]; then
+    flock -n /tmp/vina_sum_${{SLURM_ARRAY_JOB_ID}}.lock python3 run_vina.py --summarize || true
+fi
 """
     files["run_vina_hpc.sh"] = run_vina_hpc
 
