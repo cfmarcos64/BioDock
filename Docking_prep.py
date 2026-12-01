@@ -2030,7 +2030,7 @@ def build_batch_vina_package(
     partition="",
     exhaustiveness=16,
     num_modes=9,
-    max_concurrent=20,
+    max_concurrent=10,
 ):
     """Genera un paquete ZIP portátil para cribado virtual con AutoDock Vina (Local y SLURM)."""
     cx, cy, cz = box_center
@@ -2213,12 +2213,18 @@ if __name__ == "__main__":
 
 set -euo pipefail
 
+# Evitar boost::thread_resource_error en Vina 1.1.2 por stack unlimited
+ulimit -s 8192
+
 mkdir -p results logs
 
-# Cargar módulo de AutoDock Vina (ajusta según tu clúster si es necesario)
+# Cargar módulo de AutoDock Vina (prioriza 1.2.x si existe en el clúster)
 if command -v module &> /dev/null; then
     module purge
-    module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || module load autodock-vina 2>/dev/null || true
+    module load AutoDock-Vina/1.2.5 2>/dev/null || \\
+    module load AutoDock-Vina/1.2.3 2>/dev/null || \\
+    module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || \\
+    module load autodock-vina 2>/dev/null || true
 fi
 
 LIG_NAME=$(sed -n "${{SLURM_ARRAY_TASK_ID}}p" ligands_list.txt)
@@ -5158,12 +5164,19 @@ with tab3:
                                "🔷 Caja y residuos dentro de ella"
                                + (f" ({n_in} residuos)" if show_inside else ""))
 
-                cfg = (f"receptor = {pdb_name}_receptor.pdbqt\n"
-                   f"ligand = {dock_name}.pdbqt\n"
-                   f"out = {dock_name}_out.pdbqt\n\n"
-                   f"center_x = {cx:.3f}\ncenter_y = {cy:.3f}\ncenter_z = {cz:.3f}\n"
-                   f"size_x = {sx:.1f}\nsize_y = {sy:.1f}\nsize_z = {sz:.1f}\n\n"
-                   f"exhaustiveness = 8\nnum_modes = 9\ncpu = 1\n")
+                cfg = (
+                    f"receptor = {pdb_name}_receptor.pdbqt\n"
+                    f"ligand = {dock_name}.pdbqt\n"
+                    f"out = {dock_name}_out.pdbqt\n\n"
+                    f"center_x = {cx:.3f}\n"
+                    f"center_y = {cy:.3f}\n"
+                    f"center_z = {cz:.3f}\n\n"
+                    f"size_x = {sx:.1f}\n"
+                    f"size_y = {sy:.1f}\n"
+                    f"size_z = {sz:.1f}\n\n"
+                    f"exhaustiveness = 8\n"
+                    f"num_modes = 9\n"
+                )
                 st.session_state["box_params"] = ((cx, cy, cz), (sx, sy, sz))
                 st.code(cfg, language="ini")
                 
@@ -5197,7 +5210,7 @@ with tab3:
                     with bv2:
                         max_jobs = st.number_input(
                             "Tareas simultáneas máx. (%N):",
-                            min_value=1, max_value=200, value=min(len(ok_multi_ligs), 20), step=5,
+                            min_value=1, max_value=200, value=min(len(ok_multi_ligs), 10), step=5,
                             key=f"batch_conc_{pdb_name}",
                             help="Limita cuántas tareas del Job Array corren a la vez en la cola."
                         )
@@ -5258,27 +5271,39 @@ with tab3:
                     part_line_vina = f"#SBATCH --partition={hpc_partition_vina}\n" if hpc_partition_vina else ""
                     vina_slurm = f"""#!/bin/bash
 {part_line_vina}#SBATCH --nodes=1
-#SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=16G
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=8G
 #SBATCH --time=02:00:00
 #SBATCH --job-name=vina_{pdb_name}_{dock_name}
+#SBATCH --output=vina_{pdb_name}_{dock_name}_%j.out
+#SBATCH --error=vina_{pdb_name}_{dock_name}_%j.err
+
+set -euo pipefail
+
+# Evitar boost::thread_resource_error en Vina 1.1.2 por stack unlimited
+ulimit -s 8192
 
 # 1. Cargar el módulo de AutoDock Vina del sistema
 module purge
-module load AutoDock-Vina/1.1.2-linux_x86
+module load AutoDock-Vina/1.2.5 2>/dev/null || \\
+module load AutoDock-Vina/1.2.3 2>/dev/null || \\
+module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || \\
+module load autodock-vina
 
 # 2. Definir nombres de los ficheros clave
 receptor={pdb_name}_receptor.pdbqt
 ligand={dock_name}.pdbqt
 config_file={pdb_name}_{dock_name}_vina_config.txt
 output={dock_name}_out.pdbqt
+log_file="{dock_name}_vina.log"
 
-echo "Iniciando trabajo de AutoDock Vina en el supercomputador"
+echo "Iniciando trabajo de AutoDock Vina en el supercomputador ($(hostname))"
 
 # 3. Crear espacio temporal en el disco rápido (scratch) del nodo de cálculo
 export SCRATCH_DIR=/scratch/${{USER}}/${{SLURM_JOB_ID}}
 mkdir -p ${{SCRATCH_DIR}}
+trap 'rm -rf "${{SCRATCH_DIR}}"' EXIT
 echo "Directorio temporal scratch: ${{SCRATCH_DIR}}"
 
 # 4. Copiar los archivos de entrada al directorio scratch
@@ -5291,20 +5316,13 @@ cp ${{SLURM_SUBMIT_DIR}}/${{config_file}} ${{SCRATCH_DIR}}/
 cd ${{SCRATCH_DIR}}
 
 # 6. Ejecutar AutoDock Vina
-echo "Ejecutando AutoDock Vina..."
-time vina --config ${{config_file}} --cpu ${{SLURM_CPUS_PER_TASK:-8}}
+echo "Ejecutando AutoDock Vina con ${{SLURM_CPUS_PER_TASK:-4}} CPUs..."
+time vina --config "${{config_file}}" --cpu "${{SLURM_CPUS_PER_TASK:-4}}" | tee "${{log_file}}"
 
-# 7. Copiar el archivo de resultados de vuelta a tu carpeta principal
-echo "Copiando resultados de vuelta al directorio de envío..."
-cp ${{output}} ${{SLURM_SUBMIT_DIR}}/
-
-# 8. Limpiar y eliminar el directorio temporal scratch
-echo "Eliminando el directorio scratch temporal..."
-cd ${{SLURM_SUBMIT_DIR}}
-rm -rf ${{SCRATCH_DIR}}
+# 7. Copiar resultados de vuelta (solo se alcanza si vina terminó sin errores)
+cp "${{output}}" "${{log_file}}" "${{SLURM_SUBMIT_DIR}}/"
 
 echo "¡Trabajo finalizado con éxito!"
-exit 0
 """
 
                     with col_btn:
