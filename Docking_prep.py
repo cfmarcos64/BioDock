@@ -31,6 +31,7 @@ import streamlit.components.v1 as components
 from Bio import PDB
 from Bio.SeqUtils import ProtParam
 from stmol import showmol
+from Bio.PDB import MMCIFParser, PDBIO
 
 # Librerías opcionales para la preparación de docking
 try:
@@ -173,63 +174,158 @@ AF_CONF_COLORS = {
 
 
 def parse_ai_confidence_json(json_text):
-    """Extrae métricas de confianza de JSON generados por Boltz-2 o AlphaFold 3."""
-    if not json_text or not json_text.strip():
-        return {}
+    """Extrae métricas de confianza de Boltz-2 (confidence_*.json) o AlphaFold 3 (summary_confidences_*.json)."""
     data = json.loads(json_text)
-    if isinstance(data, list) and data:
-        data = data[0]
+    out = {}
+    for k in ("ptm", "iptm", "complex_plddt", "ligand_iptm", "protein_iptm",
+              "ranking_score", "fraction_disordered", "complex_pde", "confidence_score"):
+        if k in data and data[k] is not None:
+            try:
+                out[k] = float(data[k])
+            except (TypeError, ValueError):
+                pass
+    if "chains_ptm" in data and isinstance(data["chains_ptm"], dict):
+        chains_map = {}
+        for cid, val in data["chains_ptm"].items():
+            try:
+                chains_map[str(cid)] = float(val)
+            except (TypeError, ValueError):
+                pass
+        out["chains_ptm"] = chains_map
+    return out
 
-    def _pick(*keys):
-        for k in keys:
-            if k in data and data[k] is not None:
-                val = data[k]
-                if isinstance(val, (int, float)):
-                    return float(val)
-        return None
 
-    metrics = {
-        "ptm": _pick("ptm"),
-        "iptm": _pick("iptm"),
-        "complex_plddt": _pick("complex_plddt", "plddt"),
-        "complex_iplddt": _pick("complex_iplddt"),
-        "ligand_iptm": _pick("ligand_iptm"),
-        "protein_iptm": _pick("protein_iptm"),
-        "ranking_score": _pick("ranking_score", "confidence_score"),
-        "fraction_disordered": _pick("fraction_disordered"),
-        "has_clash": data.get("has_clash"),
-    }
+def cif_to_clean_pdb_str(cif_text: str) -> str:
+    """
+    Normaliza nombres de ligando >3 caracteres (ej. LIG1 -> LIG) en mmCIF
+    y convierte a PDB estándar con columnas perfectamente alineadas.
+    """
+    # 1. Normalizar identificadores de ligando de 4+ caracteres (LIG1 -> LIG, UNL1 -> UNL, etc.)
+    #    en las tablas _chem_comp, _pdbx_nonpoly_scheme y _atom_site
+    cif_clean = re.sub(r'\b(LIG|UNL|MOL|INH)\d+\b', r'\1', cif_text)
 
-    # Normalizar complex_plddt si viene en escala 0-1 (típico en Boltz-2)
-    if metrics["complex_plddt"] is not None and metrics["complex_plddt"] <= 1.0:
-        metrics["complex_plddt"] *= 100.0
-    if metrics["complex_iplddt"] is not None and metrics["complex_iplddt"] <= 1.0:
-        metrics["complex_iplddt"] *= 100.0
+    # 2. Parsear mmCIF con BioPython
+    parser = MMCIFParser(QUIET=True)
+    structure = parser.get_structure("model", io.StringIO(cif_clean))
 
-    # Extraer métricas por cadena si existen (chains_ptm / chain_pair_iptm)
-    if isinstance(data.get("chains_ptm"), dict):
-        metrics["chains_ptm"] = {str(k): float(v) for k, v in data["chains_ptm"].items()}
-    return metrics
+    # 3. Asegurar que todos los residuos tienen resname <= 3 chars y resseq entero
+    for model in structure:
+        for chain in model:
+            for residue in chain:
+                resname = residue.resname.strip()
+                if len(resname) > 3:
+                    residue.resname = resname[:3]
 
+    # 4. Escribir a string PDB con alineación estricta de columnas
+    out_io = io.StringIO()
+    pdb_io = PDBIO()
+    pdb_io.set_structure(structure)
+    pdb_io.save(out_io)
+    return out_io.getvalue()
 
 def load_ai_structure_and_plddt(filename, raw_bytes):
     """
     Lee un modelo .pdb o .cif de Boltz-2 / AlphaFold 3.
+    Extrae y sanea únicamente el bloque _atom_site del mmCIF antes de MMCIFParser
+    para evitar errores como 'invalid literal for int() with base 10: C'.
     Devuelve: (pdb_text_normalizado, resumen_plddt_dict)
     """
+    import string
+
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "pdb"
     text = raw_bytes.decode("utf-8", errors="ignore")
 
     if ext in ("cif", "mmcif"):
+        lines = text.splitlines()
+        cleaned_lines = ["data_ai_model", "loop_"]
+        headers = []
+        in_atom_site = False
+        chain_map_cif = {}
+        valid_chars = list(string.ascii_uppercase + string.digits)
+        used_cids = set()
+
+        int_cols = {
+            "_atom_site.id",
+            "_atom_site.label_seq_id",
+            "_atom_site.auth_seq_id",
+            "_atom_site.pdbx_PDB_model_num",
+            "_atom_site.label_entity_id",
+        }
+        float_cols = {
+            "_atom_site.Cartn_x",
+            "_atom_site.Cartn_y",
+            "_atom_site.Cartn_z",
+            "_atom_site.occupancy",
+            "_atom_site.B_iso_or_equiv",
+        }
+
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("_atom_site."):
+                in_atom_site = True
+                col_name = stripped.split()[0]
+                headers.append(col_name)
+                cleaned_lines.append(col_name)
+                continue
+
+            if in_atom_site:
+                if (
+                    not stripped
+                    or stripped.startswith("#")
+                    or stripped.startswith("_")
+                    or stripped.startswith("loop_")
+                    or stripped.startswith("data_")
+                ):
+                    in_atom_site = False
+                    continue
+
+                parts = stripped.split()
+                if len(parts) == len(headers):
+                    for idx, col in enumerate(headers):
+                        val = parts[idx].strip("'\"")
+                        if col in int_cols:
+                            if not val.lstrip("-").isdigit():
+                                parts[idx] = "1"
+                        elif col in float_cols:
+                            try:
+                                float(val)
+                            except ValueError:
+                                parts[idx] = "1.0" if "occupancy" in col else "0.0"
+                        elif col in ("_atom_site.label_comp_id", "_atom_site.auth_comp_id"):
+                            # Garantizar <= 3 caracteres para compatibilidad estricta con PDB (ej. LIG1 -> LIG)
+                            parts[idx] = val[:3] if len(val) > 3 else val
+                        elif col in ("_atom_site.auth_asym_id", "_atom_site.label_asym_id"):
+                            if val not in chain_map_cif:
+                                if len(val) == 1 and val not in used_cids:
+                                    used_cids.add(val)
+                                    chain_map_cif[val] = val
+                                else:
+                                    ch = next((c for c in valid_chars if c not in used_cids), "Z")
+                                    used_cids.add(ch)
+                                    chain_map_cif[val] = ch
+                            parts[idx] = chain_map_cif[val]
+                    cleaned_lines.append(" ".join(parts))
+
+        if not headers:
+            raise ValueError("El archivo mmCIF no contiene una tabla _atom_site válida.")
+
+        clean_cif_text = "\n".join(cleaned_lines) + "\n"
         parser = PDB.MMCIFParser(QUIET=True)
-        structure = parser.get_structure("ai_model", io.StringIO(text))
+        structure = parser.get_structure("ai_model", io.StringIO(clean_cif_text))
     else:
         parser = PDB.PDBParser(QUIET=True)
         structure = parser.get_structure("ai_model", io.StringIO(text))
 
+    for model_item in structure:
+        for chain in model_item:
+            for residue in chain:
+                rname = residue.resname.strip()
+                if len(rname) > 3:
+                    residue.resname = rname[:3]
+
     model = next(iter(structure))
 
-    # Recolectar todos los B-factors (pLDDT) para detectar si la escala es 0-1 o 0-100
+    # --- RECOLECTAR B-FACTORS (pLDDT) Y DETECTAR ESCALA (0-1 vs 0-100) ---
     all_bfactors = [atom.get_bfactor() for atom in model.get_atoms()]
     if not all_bfactors:
         raise ValueError("No se encontraron átomos en el archivo estructural.")
@@ -244,15 +340,25 @@ def load_ai_structure_and_plddt(filename, raw_bytes):
     for chain in model:
         c_prot = []
         c_lig = []
-        for res in chain:
+        used_resseqs = set()
+
+        for idx, res in enumerate(list(chain), start=1):
+            hetflag, resseq, icode = res.id
+            if not isinstance(resseq, int) or resseq in used_resseqs or resseq > 9999:
+                new_resseq = idx
+                while new_resseq in used_resseqs:
+                    new_resseq += 1
+                res.id = (hetflag, new_resseq, " ")
+            used_resseqs.add(res.id[1])
+
             if is_water(res):
                 continue
             atoms = list(res.get_atoms())
             if not atoms:
                 continue
+
             mean_b = sum(a.get_bfactor() * scale_factor for a in atoms) / len(atoms)
 
-            # Normalizar el B-factor guardado en el átomo a escala 0-100 para el visor 3D
             for a in atoms:
                 a.set_bfactor(round(a.get_bfactor() * scale_factor, 2))
 
@@ -272,7 +378,7 @@ def load_ai_structure_and_plddt(filename, raw_bytes):
                 "ligands": c_lig,
             }
 
-    # Exportar a PDB estándar con B-factors normalizados (0-100)
+    # --- EXPORTAR A PDB ESTÁNDAR CON B-FACTORS NORMALIZADOS (0-100) ---
     out_buf = io.StringIO()
     io_writer = PDB.PDBIO()
     io_writer.set_structure(structure)
@@ -310,6 +416,7 @@ def build_af_confidence_view(pdb_str, show_ligand=True, spin=False):
 
     prot_groups = {col: {} for col in AF_CONF_COLORS.values()}
     lig_groups = {col: {} for col in AF_CONF_COLORS.values()}
+    ion_groups = {col: {} for col in AF_CONF_COLORS.values()}
 
     for chain in model:
         for res in chain:
@@ -329,22 +436,28 @@ def build_af_confidence_view(pdb_str, show_ligand=True, spin=False):
                 col = AF_CONF_COLORS["very_low"]
 
             resnum = int(res.get_id()[1])
-            target = prot_groups if is_amino_acid(res) else lig_groups
-            target[col].setdefault(chain.id, []).append(resnum)
+            if is_amino_acid(res):
+                prot_groups[col].setdefault(chain.id, []).append(resnum)
+            elif is_ion(res):
+                ion_groups[col].setdefault(chain.id, []).append(resnum)
+            else:
+                lig_groups[col].setdefault(chain.id, []).append(resnum)
 
-    # Ocultar todo por defecto y pintar solo los grupos que tengan residuos
+    # Limpiar estilos previos
     view.setStyle({"model": 0}, {})
 
+    # 1. Proteína en cartoon coloreada por pLDDT
     for col, by_chain in prot_groups.items():
         for ch, resis in by_chain.items():
             unique_resis = sorted(set(resis))
             if not unique_resis:
                 continue
             view.setStyle(
-                {"model": 0, "chain": ch, "resi": unique_resis, "hetflag": False},
+                {"model": 0, "chain": ch, "resi": unique_resis},
                 {"cartoon": {"color": col, "arrows": True, "thickness": 0.38}}
             )
 
+    # 2. Ligandos e iones (sin depender de hetflag ni registros CONECT)
     if show_ligand:
         for col, by_chain in lig_groups.items():
             for ch, resis in by_chain.items():
@@ -352,8 +465,20 @@ def build_af_confidence_view(pdb_str, show_ligand=True, spin=False):
                 if not unique_resis:
                     continue
                 view.setStyle(
-                    {"model": 0, "chain": ch, "resi": unique_resis, "hetflag": True},
-                    {"stick": {"color": col, "radius": 0.24}}
+                    {"model": 0, "chain": ch, "resi": unique_resis},
+                    {
+                        "stick": {"colorscheme": "greenCarbon", "radius": 0.25},
+                        "sphere": {"colorscheme": "greenCarbon", "radius": 0.34}
+                    }
+                )
+        for col, by_chain in ion_groups.items():
+            for ch, resis in by_chain.items():
+                unique_resis = sorted(set(resis))
+                if not unique_resis:
+                    continue
+                view.setStyle(
+                    {"model": 0, "chain": ch, "resi": unique_resis},
+                    {"sphere": {"color": col, "radius": 0.55}}
                 )
 
     view.zoomTo()
@@ -818,8 +943,27 @@ def pdb_coords(pdb_str):
 
 
 def _finalize_ligand(obmol, name, ph, info):
-    """Cargas Gasteiger + SDF / PDB / PDBQT (Meeko si está disponible, si no Open Babel)."""
-    obmol.calccharges("gasteiger")
+    """Cargas Gasteiger (con alerta y respaldo MMFF94 para Se/B/metales) + SDF / PDB / PDBQT."""
+    charge_method = "Gasteiger"
+    try:
+        obmol.calccharges("gasteiger")
+        charges = [a.partialcharge for a in obmol.atoms]
+        # Open Babel no lanza error con Se (34) o B (5), pero deja su carga parcial en 0.0 o NaN
+        unparam_heavy = [
+            a.atomicnum for a in obmol.atoms
+            if a.atomicnum in (5, 34) and abs(a.partialcharge) < 1e-6
+        ]
+        if any(c != c for c in charges) or unparam_heavy or (len(charges) > 1 and all(abs(c) < 1e-6 for c in charges)):
+            raise ValueError("Gasteiger no parametrizado")
+    except Exception:
+        try:
+            obmol.calccharges("mmff94")
+            charge_method = "MMFF94"
+            info.append("⚠️ No se pudieron calcular cargas Gasteiger (elemento no soportado como Se/B); se aplicó MMFF94 como alternativa.")
+        except Exception:
+            charge_method = "neutras (0.0)"
+            info.append("⚠️ No se pudieron calcular cargas Gasteiger ni MMFF94; se exporta con cargas neutras (Vina las ignora).")
+
     obmol.title = name
     net_charge = sum(a.formalcharge for a in obmol.atoms)
 
@@ -836,13 +980,18 @@ def _finalize_ligand(obmol, name, ph, info):
                 raise RuntimeError(err)
             pdbqt, engine = txt, "Meeko"
         except Exception as e:
-            info.append(f"⚠️ Meeko falló ({str(e)[:100]}); PDBQT generado con Open Babel.")
+            info.append(f"ℹ️ Meeko omitido ({str(e)[:60]}); PDBQT generado con Open Babel.")
+
     if pdbqt is None:
         pdbqt = obmol.write("pdbqt")
+        if re.search(r"\bSe\b", pdbqt):
+            pdbqt = re.sub(r"(\s)Se(\s*$)", r"\1S \2", pdbqt, flags=re.MULTILINE)
+            info.append("ℹ️ Tipo de átomo 'Se' mapeado a 'S' en el PDBQT para compatibilidad con AutoDock Vina.")
 
     tors = re.search(r"TORSDOF\s+(\d+)", pdbqt)
     return {
-        "name": name, "sdf": sdf, "pdb": pdb_h, "pdbqt": pdbqt, "engine": engine, "info": info,
+        "name": name, "sdf": sdf, "pdb": pdb_h, "pdbqt": pdbqt, "engine": engine,
+        "charge_method": charge_method, "info": info,
         "net_charge": net_charge, "n_atoms": len(obmol.atoms),
         "torsions": int(tors.group(1)) if tors else None,
     }
@@ -902,23 +1051,20 @@ def read_external_ligands(filename, data, limit=500):
     return out
 
 
-def prepare_external_ligand(obmol, name, ph):
-    """Ligando externo -> fragmento principal -> H a pH -> 3D si hace falta -> SDF/PDBQT."""
+def prepare_external_ligand(obmol, name, ph, smiles=None):
+    """Ligando externo -> fragmento principal -> 3D (RDKit si hay SMILES) -> H a pH -> SDF/PDBQT."""
     info = []
-    try:
-        obmol.OBMol.StripSalts(0)           # conserva el fragmento mayor (quita contraiones)
-    except Exception:
-        pass
-    dim = obmol.OBMol.GetDimension()
-    obmol.OBMol.DeleteHydrogens()
-    obmol.OBMol.AddHydrogens(False, True, float(ph))
-    if dim == 3:
-        info.append("✅ Se conservan las coordenadas 3D de la entrada; H añadidos a pH %s." % ph)
-    else:
-        built = False
-        if HAS_RDKIT:
-            try:
-                rd = Chem.MolFromMolBlock(obmol.write("mol"), removeHs=False)
+    built_from_smiles = False
+
+    # 1. Si tenemos el SMILES original, RDKit genera el 3D primero para no perder @ y @@ en Open Babel
+    if smiles and HAS_RDKIT:
+        try:
+            # Conservar el fragmento mayor si es una sal (ej. SMILES con '.')
+            main_smi = max(smiles.split("."), key=len)
+            rd = Chem.MolFromSmiles(main_smi)
+            if rd is not None:
+                unassigned = [c for c in Chem.FindMolChiralCenters(rd, includeUnassigned=True) if c[1] == "?"]
+                rd = Chem.AddHs(rd)
                 params = AllChem.ETKDGv3()
                 params.randomSeed = 42
                 if AllChem.EmbedMolecule(rd, params) != 0:
@@ -929,15 +1075,58 @@ def prepare_external_ligand(obmol, name, ph):
                     AllChem.MMFFOptimizeMolecule(rd, maxIters=1000)
                 except Exception:
                     AllChem.UFFOptimizeMolecule(rd, maxIters=1000)
+
+                # Pasar la estructura ya en 3D a Open Babel para ajustar protonación a pH
                 obmol = pybel.readstring("mol", Chem.MolToMolBlock(rd))
-                built = True
-                info.append("✅ Conformación 3D generada con ETKDG + MMFF (sin estereoquímica definida "
-                            "si el SMILES no la incluye).")
-            except Exception as e:
-                info.append(f"⚠️ RDKit no pudo generar el 3D ({str(e)[:80]}); se usa Open Babel.")
-        if not built:
-            obmol.make3D("mmff94", 500)
-            info.append("✅ Conformación 3D generada con Open Babel (MMFF94).")
+                obmol.OBMol.DeleteHydrogens()
+                obmol.OBMol.AddHydrogens(False, True, float(ph))
+                built_from_smiles = True
+                if unassigned:
+                    info.append(f"⚠️ SMILES sin estereoquímica definida en {len(unassigned)} centro(s) quiral(es); ETKDG asignó una configuración al azar.")
+                else:
+                    info.append("✅ Conformación 3D generada con ETKDG + MMFF respetando la estereoquímica del SMILES.")
+        except Exception as e:
+            info.append(f"⚠️ RDKit directo desde SMILES falló ({str(e)[:60]}); se usa flujo estándar.")
+
+    # 2. Flujo estándar para archivos subidos (SDF, MOL2, PDB) o respaldo si falló el punto 1
+    if not built_from_smiles:
+        try:
+            obmol.OBMol.StripSalts(0)
+        except Exception:
+            pass
+        dim = obmol.OBMol.GetDimension()
+        obmol.OBMol.DeleteHydrogens()
+        obmol.OBMol.AddHydrogens(False, True, float(ph))
+        if dim == 3:
+            info.append("✅ Se conservan las coordenadas 3D de la entrada; H añadidos a pH %s." % ph)
+        else:
+            built = False
+            if HAS_RDKIT:
+                try:
+                    rd = Chem.MolFromMolBlock(obmol.write("mol"), removeHs=False)
+                    unassigned = [c for c in Chem.FindMolChiralCenters(rd, includeUnassigned=True) if c[1] == "?"]
+                    params = AllChem.ETKDGv3()
+                    params.randomSeed = 42
+                    if AllChem.EmbedMolecule(rd, params) != 0:
+                        params.useRandomCoords = True
+                        if AllChem.EmbedMolecule(rd, params) != 0:
+                            raise RuntimeError("no se pudo generar la conformación")
+                    try:
+                        AllChem.MMFFOptimizeMolecule(rd, maxIters=1000)
+                    except Exception:
+                        AllChem.UFFOptimizeMolecule(rd, maxIters=1000)
+                    obmol = pybel.readstring("mol", Chem.MolToMolBlock(rd))
+                    built = True
+                    if unassigned:
+                        info.append(f"⚠️ Entrada 2D sin estereoquímica definida en {len(unassigned)} centro(s) quiral(es); ETKDG asignó una configuración al azar.")
+                    else:
+                        info.append("✅ Conformación 3D generada con ETKDG + MMFF respetando la estereoquímica.")
+                except Exception as e:
+                    info.append(f"⚠️ RDKit no pudo generar el 3D ({str(e)[:80]}); se usa Open Babel.")
+            if not built:
+                obmol.make3D("mmff94", 500)
+                info.append("✅ Conformación 3D generada con Open Babel (MMFF94).")
+
     return _finalize_ligand(obmol, name, ph, info)
 
 
@@ -1696,40 +1885,65 @@ def render_ligand_results(results, pdb_name, prefix, kind="ext"):
     ok = [r for r in results if r.get("ok")]
     bad = [r for r in results if not r.get("ok")]
     r = ok[0] if ok else None
+
     if len(results) > 1:
-        st.dataframe([{"Ligando": x["name"], "Átomos": x.get("n_atoms"), "Carga neta": x.get("net_charge"),
-                       "Torsiones": x.get("torsions"),
-                       "Estado": "✅" if x.get("ok") else "❌ " + x.get("error", "")} for x in results],
-                     hide_index=True, width='stretch')
+        st.dataframe([
+            {
+                "Ligando": x["name"],
+                "Átomos": x.get("n_atoms"),
+                "Carga neta": x.get("net_charge"),
+                "Torsiones": x.get("torsions"),
+                "Cargas": x.get("charge_method", "Gasteiger"),
+                "Estado": (" | ".join(x.get("info", []))) if (x.get("ok") and x.get("info")) else (
+                    "✅ OK" if x.get("ok") else "❌ " + x.get("error", "")
+                ),
+            }
+            for x in results
+        ], hide_index=True, width='stretch')
+
         if ok:
-            st.download_button("📦 Todos los PDBQT (.zip)",
-                               zip_files({f"{x['name']}.pdbqt": x["pdbqt"] for x in ok}),
-                               file_name=f"{pdb_name}_ligandos_pdbqt.zip", mime="application/zip",
-                               type="primary", width='stretch', key=f"{prefix}_zip_qt")
-            st.download_button("📦 Todos los SDF (.zip)",
-                               zip_files({f"{x['name']}.sdf": x["sdf"] for x in ok}),
-                               file_name=f"{pdb_name}_ligandos_sdf.zip", mime="application/zip",
-                               width='stretch', key=f"{prefix}_zip_sdf")
+            st.download_button(
+                "📦 Todos los PDBQT (.zip)",
+                zip_files({f"{x['name']}.pdbqt": x["pdbqt"] for x in ok}),
+                file_name=f"{pdb_name}_ligandos_pdbqt.zip", mime="application/zip",
+                type="primary", width='stretch', key=f"{prefix}_zip_qt"
+            )
+            st.download_button(
+                "📦 Todos los SDF (.zip)",
+                zip_files({f"{x['name']}.sdf": x["sdf"] for x in ok}),
+                file_name=f"{pdb_name}_ligandos_sdf.zip", mime="application/zip",
+                width='stretch', key=f"{prefix}_zip_sdf"
+            )
             chosen = st.selectbox("Ver / descargar uno:", [x["name"] for x in ok], key=f"{prefix}_sel")
             r = next(x for x in ok if x["name"] == chosen)
     elif bad:
         st.error(f"No se pudo preparar «{bad[0]['name']}»: {bad[0].get('error', '')}")
+
     if r:
         st.session_state["last_prepared"] = {"name": r["name"], "sdf": r["sdf"], "kind": kind}
-        for msg in r["info"]:
-            st.write(msg)
+        for msg in r.get("info", []):
+            if msg.startswith("⚠️"):
+                st.warning(msg)
+            else:
+                st.info(msg)
         a, b, c = st.columns(3)
         a.metric("Átomos (con H)", r["n_atoms"])
         b.metric("Carga neta", f"{r['net_charge']:+d}")
         c.metric("Torsiones", r["torsions"] if r["torsions"] is not None else "—")
-        st.caption(f"PDBQT generado con {r['engine']} · cargas Gasteiger")
-        st.download_button("📥 Ligando (.sdf, con H a pH)", r["sdf"].encode(), file_name=f"{r['name']}.sdf",
-                           type="primary" if len(results) == 1 else "secondary", width='stretch',
-                           key=f"{prefix}_sdf")
-        st.download_button("📥 Ligando (.pdbqt)", r["pdbqt"].encode(), file_name=f"{r['name']}.pdbqt",
-                           width='stretch', key=f"{prefix}_qt")
-        st.download_button("📥 Ligando (.pdb con H)", r["pdb"].encode(), file_name=f"{r['name']}_H.pdb",
-                           width='stretch', key=f"{prefix}_pdb")
+        st.caption(f"PDBQT generado con {r['engine']} · cargas {r.get('charge_method', 'Gasteiger')}")
+        st.download_button(
+            "📥 Ligando (.sdf, con H a pH)", r["sdf"].encode(), file_name=f"{r['name']}.sdf",
+            type="primary" if len(results) == 1 else "secondary", width='stretch',
+            key=f"{prefix}_sdf"
+        )
+        st.download_button(
+            "📥 Ligando (.pdbqt)", r["pdbqt"].encode(), file_name=f"{r['name']}.pdbqt",
+            width='stretch', key=f"{prefix}_qt"
+        )
+        st.download_button(
+            "📥 Ligando (.pdb con H)", r["pdb"].encode(), file_name=f"{r['name']}_H.pdb",
+            width='stretch', key=f"{prefix}_pdb"
+        )
 
 
 # --- CRIBADO VIRTUAL MASIVO (BATCH VINA / SLURM JOB ARRAY) ---
@@ -1935,8 +2149,8 @@ def main():
         # Buscar vina.exe o vina_1.2.*_win.exe en la carpeta actual y rutas estándar de Windows
         local_exes = sorted(Path(".").glob("vina*.exe"), reverse=True)
         std_paths = [
-            Path(r"C:\Program Files (x86)\The Scripps Research Institute\Vina\vina.exe"),
-            Path(r"C:\Program Files\The Scripps Research Institute\Vina\vina.exe"),
+            Path("C:/Program Files (x86)/The Scripps Research Institute/Vina/vina.exe"),
+            Path("C:/Program Files/The Scripps Research Institute/Vina/vina.exe"),
         ]
         candidates = local_exes + std_paths
         found = next((c for c in candidates if c.exists()), None)
@@ -4101,8 +4315,8 @@ echo "¡Completado!"
                             chain_rows.append({
                                 "Cadena": cid,
                                 "Residuos aa": cinfo["n_res"],
-                                "pLDDT medio proteína": cinfo["prot_mean"] if cinfo["prot_mean"] is not None else "—",
-                                "pTM cadena": round(chains_ptm_map[cid], 3) if cid in chains_ptm_map else "—",
+                                "pLDDT medio proteína": f"{cinfo['prot_mean']:.1f}" if cinfo["prot_mean"] is not None else "—",
+                                "pTM cadena": f"{chains_ptm_map[cid]:.3f}" if cid in chains_ptm_map else "—",
                                 "Ligandos / Heteroátomos": lig_str,
                             })
                         if chain_rows:
@@ -4606,6 +4820,14 @@ with tab3:
                         if st.button("⚗️ Preparar ligando(s)", type="primary", width='stretch',
                                      key="btn_ext"):
                             try:
+                                # Si la entrada es SMILES (.smi / .txt), extraemos también el texto original de cada línea
+                                smi_list = []
+                                if ext_data[0].lower().endswith((".smi", ".txt")):
+                                    for raw_l in ext_data[1].decode("utf-8", errors="ignore").splitlines():
+                                        raw_l = raw_l.strip()
+                                        if raw_l and not raw_l.startswith("#"):
+                                            smi_list.append(raw_l.split()[0])
+                    
                                 mols = read_external_ligands(*ext_data)
                                 if not mols:
                                     raise ValueError("No se encontró ninguna molécula en la entrada.")
@@ -4613,7 +4835,8 @@ with tab3:
                                 bar = st.progress(0.0)
                                 for k, (nm, om) in enumerate(mols):
                                     try:
-                                        r_ = prepare_external_ligand(om, nm, ph)
+                                        raw_smi = smi_list[k] if k < len(smi_list) else None
+                                        r_ = prepare_external_ligand(om, nm, ph, smiles=raw_smi)
                                         r_["ok"] = True
                                     except Exception as e:
                                         r_ = {"name": nm, "ok": False, "error": str(e)[:150]}
@@ -4961,7 +5184,7 @@ with tab3:
                     st.caption(
                         "Se han detectado múltiples ligandos externos. Genera un paquete ZIP listo para tu clúster HPC "
                         "con todos los `.pdbqt`, el receptor, la caja actual, un **SLURM Job Array** (`run_vina_hpc.sh`) "
-                        "y `summarize_vina.py` para obtener `ranking_vina.csv`."
+                        "y `run_vina.py --summarize` para obtener `ranking_vina.csv`."
                     )
     
                     bv1, bv2, bv3 = st.columns(3)
@@ -5295,10 +5518,8 @@ with tab4:
                             key=f"bg_png_t4_{pose_idx}"
                         )
                         render_3d_png_capture_button(
-                            pv,
                             filename=f"pose_{pose_idx + 1}_{bg_opt4.lower()}.png",
-                            bg_mode=bg_opt4,
-                            key=f"cap_t4_{pose_idx}"
+                            key_suffix=f"t4_{pose_idx}",
                         )
 
                     elif exp_tool4 == "ChimeraX (.cxc)":
