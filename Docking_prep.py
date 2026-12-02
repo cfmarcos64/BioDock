@@ -2923,7 +2923,7 @@ lincs_order              = 4
 """
     tc = f"""; Termostato
 tcoupl                   = V-rescale
-tc-grps                  = {grp} Solvent_Ions
+tc-grps                  = Protein_LIG Water_and_ions
 tau_t                    = 0.1     0.1
 ref_t                    = {temp:g}   {temp:g}
 """
