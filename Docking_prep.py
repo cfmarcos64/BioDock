@@ -3112,7 +3112,14 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Producción ({p["prod_ns"]:g} ns)"',
-        "[ -f md.gro ] || { $GMX grompp -f mdp/md.mdp -c npt.gro -t npt.cpt -p topol.top -n index.ndx -o md.tpr -maxwarn 2; $GMX mdrun -v -deffnm md $MDRUN_OPTS; }",
+        "if [ ! -f md.gro ]; then",
+        "  if [ -f md.cpt ]; then",
+        "    $GMX mdrun -v -deffnm md -cpi md.cpt $MDRUN_OPTS",
+        "  else",
+        "    $GMX grompp -f mdp/md.mdp -c npt.gro -t npt.cpt -p topol.top -n index.ndx -o md.tpr -maxwarn 2",
+        "    $GMX mdrun -v -deffnm md $MDRUN_OPTS",
+        "  fi",
+        "fi",
         "",
         "# Post-procesado automático para análisis en BioDock Studio (Pestaña 7) y PyMOL",
         'echo "==> Post-procesando trayectoria (PBC, archivos ligeros PyMOL, RMSD, RMSF, Radio de Giro)"',
@@ -3340,11 +3347,12 @@ posres.addPerParticleParameter("y0")
 posres.addPerParticleParameter("z0")
 
 water_resnames = {{'HOH', 'WAT', 'SOL', 'TIP3', 'NA', 'CL', 'Na+', 'Cl-'}}
+pos_nm = modeller.positions.value_in_unit(unit.nanometer)
 restrained_count = 0
 for atom in modeller.topology.atoms():
     if atom.element is not None and atom.element.symbol != 'H' and atom.residue.name not in water_resnames:
-        pos = modeller.positions[atom.index]
-        posres.addParticle(atom.index, [pos.x, pos.y, pos.z])
+        xyz = pos_nm[atom.index]
+        posres.addParticle(atom.index, [float(xyz[0]), float(xyz[1]), float(xyz[2])])
         restrained_count += 1
 posres_idx = system.addForce(posres)
 print(f"    Átomos pesados con restricciones posicionales en equilibración: {{restrained_count}}")
@@ -3498,7 +3506,6 @@ except Exception as e:
 
 print("¡Simulación OpenMM finalizada!")
 """
-
 
 def build_openmm_slurm(job_name="openmm_md", partition=""):
     """Genera el script SLURM optimizado para nodos GPU usando /scratch."""
