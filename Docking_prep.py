@@ -195,6 +195,49 @@ def parse_ai_confidence_json(json_text):
     return out
 
 
+def format_ic50_from_log10_um(log10_um):
+    """Convierte log10(IC50 en uM) de Boltz-2 a una cadena legible (nM, uM, mM)."""
+    ic50_um = 10.0 ** float(log10_um)
+    if ic50_um < 1e-3:
+        return f"{ic50_um * 1e6:.2f} pM"
+    if ic50_um < 1.0:
+        return f"{ic50_um * 1e3:.2f} nM"
+    if ic50_um < 1000.0:
+        return f"{ic50_um:.2f} µM"
+    return f"{ic50_um / 1000.0:.2f} mM"
+
+
+def parse_ai_affinity_json(json_text):
+    """Extrae métricas de afinidad de Boltz-2 (affinity_*.json) y estima ΔG e IC50."""
+    data = json.loads(json_text)
+    out = {}
+
+    if "affinity_probability_binary" in data and data["affinity_probability_binary"] is not None:
+        out["prob_binary"] = float(data["affinity_probability_binary"])
+
+    if "affinity_pred_value" in data and data["affinity_pred_value"] is not None:
+        val = float(data["affinity_pred_value"])
+        out["pred_value"] = val
+        out["dg_kcal"] = (6.0 - val) * 1.364
+        out["ic50_str"] = format_ic50_from_log10_um(val)
+
+    # Capturar predicciones individuales del ensamble (affinity_pred_value1, 2, ...)
+    sub_vals = []
+    sub_probs = []
+    for k in sorted(data.keys()):
+        if re.fullmatch(r"affinity_pred_value\d+", k) and data[k] is not None:
+            sub_vals.append((k, float(data[k])))
+        elif re.fullmatch(r"affinity_probability_binary\d+", k) and data[k] is not None:
+            sub_probs.append((k, float(data[k])))
+
+    if sub_vals:
+        out["ensemble_values"] = sub_vals
+    if sub_probs:
+        out["ensemble_probs"] = sub_probs
+
+    return out
+
+
 def cif_to_clean_pdb_str(cif_text: str) -> str:
     """
     Normaliza nombres de ligando >3 caracteres (ej. LIG1 -> LIG) en mmCIF
@@ -222,6 +265,37 @@ def cif_to_clean_pdb_str(cif_text: str) -> str:
     pdb_io.set_structure(structure)
     pdb_io.save(out_io)
     return out_io.getvalue()
+
+
+def detect_is_plddt(raw_text: str, pdb_text: str = "") -> bool:
+    """Detecta si B-factor contiene pLDDT (0-100, mayor = mejor) o Factor B clásico (Å², menor = más rígido)."""
+    combined_upper = (raw_text[:25000] + "\n" + raw_text[-15000:]).upper()
+    if any(tag in combined_upper for tag in ("_MA_QA_METRIC", "PLDDT", "BOLTZ", "ALPHAFOLD", "CHAI-1", "ESMFOLD")):
+        return True
+    if "_EXPTL.METHOD" in combined_upper or "EXPDTA    X-RAY" in combined_upper or "EXPDTA    ELECTRON" in combined_upper:
+        return False
+
+    # Analizar los B-factors ya normalizados en el PDB convertido (o en el PDB original)
+    target_pdb = pdb_text if pdb_text else raw_text
+    b_vals = []
+    for line in target_pdb.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 66:
+            try:
+                b_vals.append(float(line[60:66]))
+            except ValueError:
+                pass
+    if not b_vals:
+        return False
+
+    max_b = max(b_vals)
+    min_b = min(b_vals)
+    # Si todos están en [0, 100] (o [0, 1]) y >70% son > 50 (o <= 1.0), es pLDDT
+    if 0.0 <= min_b and max_b <= 100.0:
+        high_conf = sum(1 for v in b_vals if v > 50.0) / len(b_vals)
+        if high_conf > 0.70 or max_b <= 1.0:
+            return True
+    return False
+
 
 def load_ai_structure_and_plddt(filename, raw_bytes):
     """
@@ -259,6 +333,11 @@ def load_ai_structure_and_plddt(filename, raw_bytes):
             "_atom_site.B_iso_or_equiv",
         }
 
+        seq_counter = 1000
+        comp_map_cif = {}
+        name_map_cif = {}
+        used_comp_names = set()
+
         for line in lines:
             stripped = line.strip()
             if stripped.startswith("_atom_site."):
@@ -281,10 +360,39 @@ def load_ai_structure_and_plddt(filename, raw_bytes):
 
                 parts = stripped.split()
                 if len(parts) == len(headers):
+                    # Detectar si es HETATM para darle un resseq único si viene con '.' o '1' compartido
+                    rec_group = "ATOM"
+                    if "_atom_site.group_PDB" in headers:
+                        rec_group = parts[headers.index("_atom_site.group_PDB")].strip("'\"")
+
+                    asym_raw = ""
+                    if "_atom_site.auth_asym_id" in headers:
+                        asym_raw = parts[headers.index("_atom_site.auth_asym_id")].strip("'\"")
+                    elif "_atom_site.label_asym_id" in headers:
+                        asym_raw = parts[headers.index("_atom_site.label_asym_id")].strip("'\"")
+
+                    comp_raw = ""
+                    if "_atom_site.label_comp_id" in headers:
+                        comp_raw = parts[headers.index("_atom_site.label_comp_id")].strip("'\"")
+                    elif "_atom_site.auth_comp_id" in headers:
+                        comp_raw = parts[headers.index("_atom_site.auth_comp_id")].strip("'\"")
+
+                    # Asignar un número de residuo único por cada (cadena, comp_id) no estándar
+                    if rec_group == "HETATM":
+                        het_key = (asym_raw, comp_raw)
+                        if het_key not in comp_map_cif:
+                            seq_counter += 1
+                            comp_map_cif[het_key] = str(seq_counter)
+                        unique_het_seq = comp_map_cif[het_key]
+                    else:
+                        unique_het_seq = None
+
                     for idx, col in enumerate(headers):
                         val = parts[idx].strip("'\"")
                         if col in int_cols:
-                            if not val.lstrip("-").isdigit():
+                            if unique_het_seq is not None and col in ("_atom_site.label_seq_id", "_atom_site.auth_seq_id"):
+                                parts[idx] = unique_het_seq
+                            elif not val.lstrip("-").isdigit():
                                 parts[idx] = "1"
                         elif col in float_cols:
                             try:
@@ -292,8 +400,23 @@ def load_ai_structure_and_plddt(filename, raw_bytes):
                             except ValueError:
                                 parts[idx] = "1.0" if "occupancy" in col else "0.0"
                         elif col in ("_atom_site.label_comp_id", "_atom_site.auth_comp_id"):
-                            # Garantizar <= 3 caracteres para compatibilidad estricta con PDB (ej. LIG1 -> LIG)
-                            parts[idx] = val[:3] if len(val) > 3 else val
+                            raw_comp = val.upper()
+                            if raw_comp not in name_map_cif:
+                                if len(raw_comp) <= 3 and raw_comp not in used_comp_names:
+                                    short_v = raw_comp
+                                else:
+                                    m_num = re.match(r"^([A-Za-z]{2})[A-Za-z]*(\d+)$", raw_comp)
+                                    cand = (f"{m_num.group(1)}{m_num.group(2)}"[:3] if m_num else raw_comp[:3]).upper()
+                                    if cand in used_comp_names:
+                                        prefix_c = cand[:2] if len(cand) >= 2 else "LG"
+                                        cand = next(
+                                            f"{prefix_c}{n}" for n in range(1, 10)
+                                            if f"{prefix_c}{n}" not in used_comp_names
+                                        )
+                                    short_v = cand
+                                used_comp_names.add(short_v)
+                                name_map_cif[raw_comp] = short_v
+                            parts[idx] = name_map_cif[raw_comp]
                         elif col in ("_atom_site.auth_asym_id", "_atom_site.label_asym_id"):
                             if val not in chain_map_cif:
                                 if len(val) == 1 and val not in used_cids:
@@ -788,7 +911,12 @@ def simple_color(mode, rmin, rmax):
     if mode == "Por cadena":
         return {'colorscheme': 'chain'}
     if mode == "Factor B":
-        return {'colorscheme': {'prop': 'b', 'gradient': 'roygb', 'min': 80, 'max': 10}}  # alto B = rojo
+        if st.session_state.get("is_plddt", False):
+            # En 3Dmol.js, 'roygb' mapea min -> Azul y max -> Rojo.
+            # Para pLDDT (IA): 100 = Azul (alta confianza), 50 = Rojo (baja confianza).
+            return {'colorscheme': {'prop': 'b', 'gradient': 'roygb', 'min': 100, 'max': 50}}
+        # Para Factor B clásico (experimental): 10 Å² = Azul (rígido), 80 Å² = Rojo (móvil).
+        return {'colorscheme': {'prop': 'b', 'gradient': 'roygb', 'min': 10, 'max': 80}}
     if mode in SOLID_COLORS:
         return {'color': SOLID_COLORS[mode]}
     return {'colorscheme': {'prop': 'resi', 'gradient': 'roygb', 'min': rmin, 'max': rmax}}
@@ -846,7 +974,7 @@ def build_3dmol_view(pdb_str, ligand_str, style_type, color_mode, show_protein, 
             elif color_mode == "Arcoíris (N→C)":
                 surf = {'colorscheme': {'prop': 'resi', 'gradient': 'roygb', 'min': rmin, 'max': rmax}}
             elif color_mode == "Factor B":
-                surf = {'colorscheme': {'prop': 'b', 'gradient': 'roygb', 'min': 80, 'max': 10}}
+                surf = simple_color("Factor B", rmin, rmax)
             else:
                 surf = {'color': '#b8bcc6'}
             view.addSurface(py3Dmol.SES, dict(surf, opacity=surf_opacity), {'model': prot_idx})
@@ -1139,22 +1267,89 @@ def zip_files(files):
     return buf.getvalue()
 
 
+def _charge_cofactors_to_pdbqt(hetatm_pdb_block: str, ph: float = 7.4) -> tuple[str, list[str]]:
+    """Convierte bloques HETATM de cofactores a líneas PDBQT rígidas sin fallar por cargas Gasteiger."""
+    warnings = []
+    if not hetatm_pdb_block.strip():
+        return "", warnings
+
+    # Normalizar nombres de residuo de 4 letras (ej. LIG1 -> LG1) para cumplir estándar PDB
+    clean_lines = []
+    for line in hetatm_pdb_block.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 21:
+            resname = line[17:21].strip()
+            if len(resname) > 3:
+                line = line[:17] + f"{resname[:2]}{resname[-1]:<1}" + " " + line[21:]
+        clean_lines.append(line)
+    pdb_clean = "\n".join(clean_lines) + "\n"
+
+    obmol = pybel.readstring("pdb", pdb_clean)
+    obmol.OBMol.DeleteHydrogens()
+    obmol.OBMol.AddHydrogens(False, True, float(ph))
+
+    # Intentar Gasteiger -> respaldo MMFF94 -> respaldo cargas 0.0 (Vina no usa cargas parciales)
+    try:
+        obmol.calccharges("gasteiger")
+        charges = [a.partialcharge for a in obmol.atoms]
+        if any(c != c for c in charges) or (len(charges) > 1 and all(abs(c) < 1e-6 for c in charges)):
+            raise ValueError("Gasteiger no válido")
+    except Exception:
+        try:
+            obmol.calccharges("mmff94")
+            warnings.append("ℹ️ Cofactores parametrizados con cargas MMFF94 (Gasteiger no soportado).")
+        except Exception:
+            for a in obmol.atoms:
+                a.OBAtom.SetPartialCharge(0.0)
+            warnings.append("ℹ️ Cofactores exportados con cargas neutras 0.000 (AutoDock Vina no las usa en su scoring).")
+
+    # Exportar como receptor rígido (-xr) para que no añada etiquetas ROOT/BRANCH
+    pdbqt_cof = obmol.write("pdbqt", opt={"r": None})
+
+    # Extraer solo líneas ATOM/HETATM válidas
+    atom_lines = [l for l in pdbqt_cof.splitlines() if l.startswith(("ATOM  ", "HETATM"))]
+    
+    # Mapear metales no soportados por Vina (ej. lantánidos) a 'CA' (radio iónico ~1.03 Å, idéntico a La3+)
+    UNSUPPORTED_METALS = {"LA", "CE", "PR", "ND", "PM", "SM", "EU", "GD", "TB", "DY", "HO", "ER", "TM", "YB", "LU", "Y", "SC", "SR", "BA"}
+    mapped_metals = set()
+    atom_lines = []
+    for l in pdbqt_cof.splitlines():
+        if l.startswith(("ATOM  ", "HETATM")):
+            atype = l[77:79].strip().upper()
+            if atype in UNSUPPORTED_METALS:
+                mapped_metals.add(atype)
+                l = l[:77] + "Ca"
+            atom_lines.append(l)
+
+    if mapped_metals:
+        warnings.append(
+            f"ℹ️ Metal(es) {', '.join(sorted(mapped_metals))} mapeado(s) a tipo de átomo 'Ca' en PDBQT "
+            "(mismo radio iónico y parámetros de coordinación compatibles con AutoDock Vina)."
+        )
+    
+    return "\n".join(atom_lines) + ("\n" if atom_lines else ""), warnings
+
+
 def prepare_receptor(pdb_str, ph, method):
-    """Proteína -> H a pH (PDB2PQR+PROPKA u Open Babel) -> cargas Gasteiger -> PDBQT rígido."""
+    """Proteína -> H a pH (PDB2PQR+PROPKA u Open Babel) -> cargas Gasteiger -> PDBQT rígido (+ cofactores HETATM)."""
     info = []
     # Sin aguas para docking
     pdb_str = "\n".join(l for l in pdb_str.splitlines()
                         if not (l.startswith("HETATM") and l[17:20].strip() in WATER_NAMES))
     # Solo átomos: HELIX/SHEET y demás cabeceras acaban en el PDBQT y Vina las rechaza
     pdb_str = "\n".join(l for l in pdb_str.splitlines() if l.startswith(("ATOM", "HETATM", "TER", "END")))
+
+    # Separar proteína (ATOM/TER) de cofactores conservados (HETATM)
+    protein_pdb = "\n".join(l for l in pdb_str.splitlines() if l.startswith(("ATOM", "TER", "END")))
+    cofactors_pdb = "\n".join(l for l in pdb_str.splitlines() if l.startswith("HETATM"))
+
     add_h = True
-    protonated = pdb_str
+    protonated = protein_pdb
 
     if method.startswith("PDB2PQR"):
         with tempfile.TemporaryDirectory() as td:
             pin, pout, pqr = (os.path.join(td, n) for n in ("in.pdb", "out.pdb", "out.pqr"))
             with open(pin, "w") as f:
-                f.write(pdb_str)
+                f.write(protein_pdb)
             cmd = [sys.executable, "-m", "pdb2pqr", "--ff", "AMBER", "--with-ph", str(ph),
                    "--titration-state-method", "propka", "--drop-water", "--keep-chain",
                    "--pdb-output", pout, pin, pqr]
@@ -1177,6 +1372,16 @@ def prepare_receptor(pdb_str, ph, method):
     pdbqt = mol.write("pdbqt", opt={"r": None})   # receptor rígido, sin ROOT/BRANCH
     pdbqt = "\n".join(l for l in pdbqt.splitlines() if l.startswith(("ATOM", "HETATM", "REMARK"))) + "\n"
     pdb_h = mol.write("pdb") if add_h else protonated
+
+    # Procesar cofactores conservados (si los hay) y fusionarlos en el receptor
+    if cofactors_pdb.strip():
+        cof_pdbqt, cof_warns = _charge_cofactors_to_pdbqt(cofactors_pdb, ph)
+        info.extend(cof_warns)
+        if cof_pdbqt:
+            pdbqt = pdbqt.rstrip("\n") + "\n" + cof_pdbqt
+            pdb_h = pdb_h.rstrip("\n") + "\n" + cofactors_pdb + "\n"
+            info.append("✅ Cofactores conservados incluidos en el receptor rígido.")
+
     n_qt = sum(1 for l in pdbqt.splitlines() if l.startswith(("ATOM", "HETATM")))
     return {"pdbqt": pdbqt, "pdb": pdb_h, "n_h": n_h, "n_atoms_pdbqt": n_qt, "info": info}
 
@@ -2019,6 +2224,243 @@ def main():
 if __name__ == "__main__":
     main()
 '''
+
+def build_single_vina_package(
+    pdb_name,
+    dock_name,
+    box_center,
+    box_size,
+    mode="full",  # "full" | "local"
+    receptor_pdbqt=None,
+    ligand_pdbqt=None,
+    partition="",
+    exhaustiveness=8,
+    num_modes=9,
+):
+    """Genera un paquete ZIP completo para 1 ligando (Docking global o Local-only rescoring/minimización)."""
+    cx, cy, cz = box_center
+    sx, sy, sz = box_size
+    rec_file = f"{pdb_name}_receptor.pdbqt"
+    lig_file = f"{dock_name}.pdbqt"
+    cfg_file = f"{pdb_name}_{dock_name}_vina_config.txt"
+    part_line = f"#SBATCH --partition={partition}\n" if partition else ""
+
+    if mode == "local":
+        out_file = f"{dock_name}_minimized.pdbqt"
+        log_file = f"{dock_name}_rescore.log"
+        sh_file = f"run_rescore_{pdb_name}_{dock_name}.sh"
+
+        cfg_txt = (
+            f"receptor = {rec_file}\n"
+            f"ligand = {lig_file}\n"
+            f"out = {out_file}\n\n"
+            f"center_x = {cx:.3f}\n"
+            f"center_y = {cy:.3f}\n"
+            f"center_z = {cz:.3f}\n\n"
+            f"size_x = {sx:.1f}\n"
+            f"size_y = {sy:.1f}\n"
+            f"size_z = {sz:.1f}\n"
+        )
+
+        run_py = f'''#!/usr/bin/env python3
+"""Re-puntuación estática (--score_only) y minimización local (--local_only) en PC local."""
+import re, shutil, subprocess, sys
+from pathlib import Path
+
+vina_exe = shutil.which("vina")
+if not vina_exe:
+    local_exes = sorted(Path(".").glob("vina*.exe"), reverse=True)
+    vina_exe = str(local_exes[0].resolve()) if local_exes else None
+if not vina_exe:
+    sys.exit("Error: No se encontró 'vina' en el PATH ni vina*.exe en esta carpeta.")
+
+def run_mode(flag, extra=()):
+    cmd = [vina_exe, "--config", "{cfg_file}", flag, *extra]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    txt = p.stdout + "\\n" + p.stderr
+    m = re.search(r"Estimated Free Energy of Binding\\s*:\\s*(-?\\d+\\.\\d+)", txt)
+    if not m:
+        m = re.search(r"Affinity:\\s*(-?\\d+\\.\\d+)", txt)
+    return (float(m.group(1)) if m else None), txt
+
+dg_static, log_static = run_mode("--score_only")
+dg_local, log_local = run_mode("--local_only", ["--out", "{out_file}"])
+
+Path("{log_file}").write_text(
+    "=== 1. SCORE_ONLY (Pose cruda sin mover) ===\\n" + log_static +
+    "\\n=== 2. LOCAL_ONLY (Pose minimizada localmente) ===\\n" + log_local,
+    encoding="utf-8"
+)
+print(f"Energía pose cruda (--score_only):     {{dg_static}} kcal/mol")
+print(f"Energía tras minimizar (--local_only): {{dg_local}} kcal/mol")
+print(f"Pose relajada guardada en:             {out_file}")
+'''
+
+        slurm_sh = f"""#!/usr/bin/env bash
+{part_line}#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=4G
+#SBATCH --time=00:20:00
+#SBATCH --job-name=rescore_{pdb_name}_{dock_name}
+#SBATCH --output=rescore_{pdb_name}_{dock_name}_%j.out
+#SBATCH --error=rescore_{pdb_name}_{dock_name}_%j.err
+
+set -euo pipefail
+ulimit -s 8192
+
+module purge
+module load AutoDock-Vina/1.2.5 2>/dev/null || \\
+module load AutoDock-Vina/1.2.3 2>/dev/null || \\
+module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || \\
+module load autodock-vina
+
+receptor="{rec_file}"
+ligand="{lig_file}"
+config_file="{cfg_file}"
+output="{out_file}"
+log_file="{log_file}"
+
+export SCRATCH_DIR="/scratch/${{USER}}/${{SLURM_JOB_ID}}"
+mkdir -p "${{SCRATCH_DIR}}"
+trap 'rm -rf "${{SCRATCH_DIR}}"' EXIT
+
+cp "${{SLURM_SUBMIT_DIR}}/${{receptor}}" "${{SCRATCH_DIR}}/"
+cp "${{SLURM_SUBMIT_DIR}}/${{ligand}}" "${{SCRATCH_DIR}}/"
+cp "${{SLURM_SUBMIT_DIR}}/${{config_file}}" "${{SCRATCH_DIR}}/"
+
+cd "${{SCRATCH_DIR}}"
+echo "=== 1. Evaluación estática (--score_only) ===" | tee "${{log_file}}"
+vina --config "${{config_file}}" --score_only | tee -a "${{log_file}}"
+
+echo -e "\\n=== 2. Minimización local (--local_only) ===" | tee -a "${{log_file}}"
+vina --config "${{config_file}}" --local_only --out "${{output}}" | tee -a "${{log_file}}"
+
+cp "${{output}}" "${{log_file}}" "${{SLURM_SUBMIT_DIR}}/"
+echo "¡Re-puntuación y minimización local finalizadas!"
+"""
+
+        readme_txt = (
+            f"# Re-puntuación Local y Minimización con AutoDock Vina — BioDock Studio\n\n"
+            f"Este paquete evalúa la energía física (ΔG en kcal/mol) de la pose inicial (`{lig_file}`) "
+            f"sin realizar búsqueda conformacional global:\n"
+            f"1. **`--score_only`**: puntúa las coordenadas exactas de entrada sin mover ningún átomo.\n"
+            f"2. **`--local_only`**: relaja localmente torsiones y choques estéricos cercanos y guarda `{out_file}`.\n\n"
+            f"## Ejecución en PC local\n"
+            f"```bash\n"
+            f"python run_vina.py\n"
+            f"```\n\n"
+            f"## Ejecución en clúster HPC (SLURM)\n"
+            f"```bash\n"
+            f"sbatch {sh_file}\n"
+            f"```\n"
+        )
+
+    else:
+        out_file = f"{dock_name}_out.pdbqt"
+        log_file = f"{dock_name}_vina.log"
+        sh_file = f"run_vina_{pdb_name}_{dock_name}.sh"
+
+        cfg_txt = (
+            f"receptor = {rec_file}\n"
+            f"ligand = {lig_file}\n"
+            f"out = {out_file}\n\n"
+            f"center_x = {cx:.3f}\n"
+            f"center_y = {cy:.3f}\n"
+            f"center_z = {cz:.3f}\n\n"
+            f"size_x = {sx:.1f}\n"
+            f"size_y = {sy:.1f}\n"
+            f"size_z = {sz:.1f}\n\n"
+            f"exhaustiveness = {int(exhaustiveness)}\n"
+            f"num_modes = {int(num_modes)}\n"
+        )
+
+        run_py = f'''#!/usr/bin/env python3
+"""Ejecución de AutoDock Vina (docking completo) en PC local."""
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+cpus = max(1, (os.cpu_count() or 2) - 1)
+vina_exe = shutil.which("vina")
+if not vina_exe:
+    local_exes = sorted(Path(".").glob("vina*.exe"), reverse=True)
+    vina_exe = str(local_exes[0].resolve()) if local_exes else None
+if not vina_exe:
+    sys.exit("Error: No se encontró 'vina' en el PATH ni vina*.exe en esta carpeta.")
+
+cmd = [vina_exe, "--config", "{cfg_file}", "--cpu", str(cpus)]
+print(f"Ejecutando Vina con {{cpus}} CPUs...")
+res = subprocess.run(cmd, capture_output=True, text=True)
+Path("{log_file}").write_text(res.stdout + "\\n" + res.stderr, encoding="utf-8")
+print(res.stdout)
+if res.returncode != 0:
+    sys.exit(res.stderr)
+'''
+
+        slurm_sh = f"""#!/usr/bin/env bash
+{part_line}#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=8G
+#SBATCH --time=02:00:00
+#SBATCH --job-name=vina_{pdb_name}_{dock_name}
+#SBATCH --output=vina_{pdb_name}_{dock_name}_%j.out
+#SBATCH --error=vina_{pdb_name}_{dock_name}_%j.err
+
+set -euo pipefail
+ulimit -s 8192
+
+module purge
+module load AutoDock-Vina/1.2.5 2>/dev/null || \\
+module load AutoDock-Vina/1.2.3 2>/dev/null || \\
+module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || \\
+module load autodock-vina
+
+receptor="{rec_file}"
+ligand="{lig_file}"
+config_file="{cfg_file}"
+output="{out_file}"
+log_file="{log_file}"
+
+export SCRATCH_DIR="/scratch/${{USER}}/${{SLURM_JOB_ID}}"
+mkdir -p "${{SCRATCH_DIR}}"
+trap 'rm -rf "${{SCRATCH_DIR}}"' EXIT
+
+cp "${{SLURM_SUBMIT_DIR}}/${{receptor}}" "${{SCRATCH_DIR}}/"
+cp "${{SLURM_SUBMIT_DIR}}/${{ligand}}" "${{SCRATCH_DIR}}/"
+cp "${{SLURM_SUBMIT_DIR}}/${{config_file}}" "${{SCRATCH_DIR}}/"
+
+cd "${{SCRATCH_DIR}}"
+time vina --config "${{config_file}}" --cpu "${{SLURM_CPUS_PER_TASK:-4}}" | tee "${{log_file}}"
+
+cp "${{output}}" "${{log_file}}" "${{SLURM_SUBMIT_DIR}}/"
+echo "¡Trabajo finalizado con éxito!"
+"""
+
+        readme_txt = (
+            f"# Docking Molecular con AutoDock Vina — BioDock Studio\n\n"
+            f"## Ejecución en PC local\n"
+            f"```bash\n"
+            f"python run_vina.py\n"
+            f"```\n\n"
+            f"## Ejecución en clúster HPC (SLURM)\n"
+            f"```bash\n"
+            f"sbatch {sh_file}\n"
+            f"```\n"
+        )
+
+    files = {
+        cfg_file: cfg_txt,
+        sh_file: slurm_sh,
+        "run_vina.py": run_py,
+        "README.md": readme_txt,
+    }
+    if receptor_pdbqt:
+        files[rec_file] = receptor_pdbqt
+    if ligand_pdbqt:
+        files[lig_file] = ligand_pdbqt
+
+    return files, cfg_txt, sh_file
 
 
 def build_batch_vina_package(
@@ -3840,7 +4282,7 @@ with tab1:
             input_method = st.radio(
                 "Método de entrada:",
                 ["Código PDB (Ej. 1HSG, 4AKE)",
-                 "Subir archivo .pdb local",
+                 "Subir archivo local (.pdb / .cif)",
                  "Secuencia de aminoácidos (Generar scripts para HPC)",
                  "Auditor de Confianza IA (Boltz-2 / AlphaFold 3)"],
                 key="input_method"
@@ -3873,6 +4315,7 @@ with tab1:
                             if data:
                                 st.session_state["raw_pdb"] = data
                                 st.session_state["pdb_name"] = pdb_code.upper()
+                                st.session_state["is_plddt"] = False
                                 protein_name = extract_molecule_name(data, default_code=pdb_code)
                                 st.session_state["molecule_title"] = protein_name
                                 st.session_state.pop("rec_prep", None)
@@ -3883,32 +4326,43 @@ with tab1:
                             else:
                                 st.error("Error al descargar el PDB.")
 
-            elif input_method == "Subir archivo .pdb local":
+            elif input_method == "Subir archivo local (.pdb / .cif)":
                 uploaded_file = st.file_uploader(
-                    "Sube tu archivo estructural (.pdb / .ent):",
-                    type=["pdb", "ent"],
+                    "Sube tu archivo estructural (.pdb, .ent, .cif, .mmcif):",
+                    type=["pdb", "ent", "cif", "mmcif"],
                     key="local_pdb_up"
                 )
                 if uploaded_file is not None:
                     file_bytes = uploaded_file.getvalue()
                     file_hash = hashlib.md5(file_bytes).hexdigest()
                     if st.session_state.get("last_uploaded_hash") != file_hash:
-                        text_data = file_bytes.decode("utf-8", errors="ignore")
-                        if "ATOM  " in text_data or "HETATM" in text_data:
-                            base_local = safe_name(uploaded_file.name.rsplit(".", 1)[0], "proteina")
-                            st.session_state["raw_pdb"] = text_data
-                            st.session_state["pdb_name"] = base_local
-                            st.session_state["molecule_title"] = extract_molecule_name(
-                                text_data, default_code=base_local
-                            )
-                            st.session_state["last_uploaded_hash"] = file_hash
-                            st.session_state.pop("rec_prep", None)
-                            st.session_state.pop("lig_prep", None)
-                            st.rerun()
-                        else:
-                            st.error("El archivo subido no contiene registros ATOM/HETATM válidos de PDB.")
+                        ext = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else "pdb"
+                        base_local = safe_name(uploaded_file.name.rsplit(".", 1)[0], "proteina")
+                        try:
+                            raw_original_text = file_bytes.decode("utf-8", errors="ignore")
+                            if ext in ("cif", "mmcif"):
+                                # Reutiliza el saneador mmCIF -> PDB (normaliza LIG1 -> LIG y escala B-factor/pLDDT)
+                                text_data, _ = load_ai_structure_and_plddt(uploaded_file.name, file_bytes)
+                                title_local = f"{base_local} (mmCIF / Boltz-2)"
+                            else:
+                                text_data = raw_original_text
+                                title_local = extract_molecule_name(text_data, default_code=base_local)
+
+                            if "ATOM  " in text_data or "HETATM" in text_data:
+                                st.session_state["raw_pdb"] = text_data
+                                st.session_state["pdb_name"] = base_local
+                                st.session_state["is_plddt"] = detect_is_plddt(raw_original_text, text_data)
+                                st.session_state["molecule_title"] = title_local
+                                st.session_state["last_uploaded_hash"] = file_hash
+                                st.session_state.pop("rec_prep", None)
+                                st.session_state.pop("lig_prep", None)
+                                st.rerun()
+                            else:
+                                st.error("El archivo subido no contiene registros ATOM/HETATM válidos.")
+                        except Exception as e:
+                            st.error(f"No se pudo procesar el archivo estructural: {e}")
                 else:
-                    st.caption("Formatos soportados: `.pdb` o `.ent` (RCSB, modelos homólogos, estructuras preparadas).")
+                    st.caption("Formatos soportados: `.pdb`, `.ent`, `.cif` o `.mmcif` (RCSB, Boltz-2, AlphaFold 3, modelos homólogos).")
 
             elif input_method == "Secuencia de aminoácidos (Generar scripts para HPC)":
                 st.markdown("### 🧬 Generador Multi-Entidad para Superordenador (HPC)")
@@ -3957,7 +4411,6 @@ with tab1:
                                 "ids": clean_ids or [default_ids[idx]],
                                 "sequence": clean_seq
                             })
-
                 # --- 2. LIGANDOS OPCIONALES (SMILES) ---
                 st.markdown("#### 2. Ligandos pequeños opcionales (Boltz-2)")
                 add_ligands = st.checkbox(
@@ -4040,6 +4493,11 @@ with tab1:
                         yaml_lines.append("  - ligand:")
                         yaml_lines.append(f"      id: {lig['id']}")
                         yaml_lines.append(f"      smiles: '{safe_smi}'")
+
+                    if ligand_entries:
+                        yaml_lines.append("properties:")
+                        yaml_lines.append("  - affinity:")
+                        yaml_lines.append(f"      binder: {ligand_entries[0]['id']}")
 
                     boltz_yaml = "\n".join(yaml_lines) + "\n"
 
@@ -4205,14 +4663,14 @@ echo "¡Completado!"
                     st.warning("⚠️ Introduce al menos una secuencia de aminoácidos arriba para generar los archivos de configuración.")
 
             elif input_method == "Auditor de Confianza IA (Boltz-2 / AlphaFold 3)":
-                st.markdown("### 🛡️ Auditor de Confianza IA (Boltz-2 / AlphaFold 3)")
+                st.markdown("### 🛡️ Auditor de Confianza y Afinidad IA (Boltz-2 / AlphaFold 3)")
                 st.info(
-                    "Sube el modelo predicho (`.cif` o `.pdb`) y su archivo de métricas (`confidence_*.json` o "
-                    "`summary_confidences_*.json`) devueltos por tu clúster HPC para evaluar pTM, ipTM, pLDDT del ligando "
-                    "y visualizar la confianza estructural."
+                    "Sube el modelo predicho (`.cif` o `.pdb`) y, opcionalmente, los archivos JSON devueltos por "
+                    "Boltz-2 / AlphaFold 3 (`confidence_*.json` y `affinity_*.json`) para evaluar pTM, ipTM, pLDDT "
+                    "y la afinidad de unión estimada."
                 )
 
-                c_ai1, c_ai2 = st.columns(2)
+                c_ai1, c_ai2, c_ai3 = st.columns(3)
                 with c_ai1:
                     up_ai_struct = st.file_uploader(
                         "1. Estructura predicha (.cif / .pdb):",
@@ -4221,9 +4679,15 @@ echo "¡Completado!"
                     )
                 with c_ai2:
                     up_ai_json = st.file_uploader(
-                        "2. Archivo de confianza (.json, opcional):",
+                        "2. Confianza (confidence_*.json, opcional):",
                         type=["json"],
                         key="ai_audit_json"
+                    )
+                with c_ai3:
+                    up_ai_aff = st.file_uploader(
+                        "3. Afinidad (affinity_*.json, opcional):",
+                        type=["json"],
+                        key="ai_audit_aff"
                     )
 
                 if up_ai_struct is not None:
@@ -4235,6 +4699,12 @@ echo "¡Completado!"
                         if up_ai_json is not None:
                             json_metrics = parse_ai_confidence_json(
                                 up_ai_json.getvalue().decode("utf-8", errors="ignore")
+                            )
+
+                        aff_metrics = {}
+                        if up_ai_aff is not None:
+                            aff_metrics = parse_ai_affinity_json(
+                                up_ai_aff.getvalue().decode("utf-8", errors="ignore")
                             )
 
                         n_chains_total = len(plddt_info["per_chain"])
@@ -4287,6 +4757,76 @@ echo "¡Completado!"
                             ),
                             delta_color="normal" if (lig_plddt and lig_plddt >= 85) else ("off" if not has_ligands else "inverse")
                         )
+
+                        # --- BLOQUE DE AFINIDAD DE UNIÓN (BOLTZ-2) ---
+                        if aff_metrics:
+                            st.markdown("#### 🧪 Predicción de Afinidad de Unión (Boltz-2)")
+                            a1, a2, a3, a4 = st.columns(4)
+
+                            prob_b = aff_metrics.get("prob_binary")
+                            pred_v = aff_metrics.get("pred_value")
+                            dg_est = aff_metrics.get("dg_kcal")
+                            ic50_s = aff_metrics.get("ic50_str")
+
+                            a1.metric(
+                                "Probabilidad de unión (Binder)",
+                                f"{prob_b * 100:.1f}%" if prob_b is not None else "—",
+                                delta="Alta (>80%)" if (prob_b is not None and prob_b >= 0.8) else (
+                                    "Moderada (50–80%)" if (prob_b is not None and prob_b >= 0.5) else (
+                                        "Baja (<50%)" if prob_b is not None else None
+                                    )
+                                ),
+                                delta_color="normal" if (prob_b is not None and prob_b >= 0.8) else (
+                                    "off" if (prob_b is not None and prob_b >= 0.5) else "inverse"
+                                )
+                            )
+                            a2.metric(
+                                "ΔG estimado (Boltz-2)",
+                                f"{dg_est:.2f} kcal/mol" if dg_est is not None else "—",
+                                delta="Fuerte (≤ -8.0)" if (dg_est is not None and dg_est <= -8.0) else (
+                                    "Moderada" if dg_est is not None else None
+                                ),
+                                delta_color="normal" if (dg_est is not None and dg_est <= -8.0) else "off"
+                            )
+                            a3.metric(
+                                "IC₅₀ estimada",
+                                ic50_s if ic50_s is not None else "—",
+                                delta=f"log₁₀(IC₅₀): {pred_v:.2f}" if pred_v is not None else None,
+                                delta_color="off"
+                            )
+                            a4.metric(
+                                "Valor bruto Boltz-2",
+                                f"{pred_v:.3f}" if pred_v is not None else "—",
+                                delta="Unidades: log₁₀(µM)",
+                                delta_color="off"
+                            )
+
+                            # Advertencia si se subió por error un confidence_*.json en la ranura de afinidad
+                            if prob_b is None and pred_v is None:
+                                st.warning(
+                                    "⚠️ El archivo JSON subido en la ranura de afinidad no contiene "
+                                    "`affinity_probability_binary` ni `affinity_pred_value`. Asegúrate de subir "
+                                    "el archivo `affinity_<nombre>.json`."
+                                )
+                            elif "ensemble_values" in aff_metrics:
+                                ens_rows = []
+                                probs_dict = dict(aff_metrics.get("ensemble_probs", []))
+                                for idx_m, (k_v, v_val) in enumerate(aff_metrics["ensemble_values"], start=1):
+                                    k_p = f"affinity_probability_binary{idx_m}"
+                                    p_m = probs_dict.get(k_p)
+                                    ens_rows.append({
+                                        "Modelo del ensamble": f"Modelo #{idx_m}",
+                                        "log₁₀(IC₅₀ µM)": round(v_val, 3),
+                                        "IC₅₀ estimada": format_ic50_from_log10_um(v_val),
+                                        "ΔG aprox. (kcal/mol)": round((6.0 - v_val) * 1.364, 2),
+                                        "Prob. unión": f"{p_m * 100:.1f}%" if p_m is not None else "—",
+                                    })
+                                with st.expander("🔍 Desglose por modelo del ensamble de afinidad (Boltz-2)", expanded=False):
+                                    st.dataframe(ens_rows, hide_index=True, width='stretch')
+                                    st.caption(
+                                        "Conversión oficial de Boltz-2: ΔG ≈ (6 − affinity_pred_value) × 1.364 kcal/mol. "
+                                        "Para discriminar análogos muy cercanos, contrasta con AutoDock Vina (Pestaña 3/4) o dinámica molecular."
+                                    )
 
                         if not is_complex:
                             if ptm_val is not None and ptm_val >= 0.80:
@@ -4376,6 +4916,7 @@ echo "¡Completado!"
                             ):
                                 st.session_state["raw_pdb"] = norm_pdb
                                 st.session_state["pdb_name"] = base_ai_name
+                                st.session_state["is_plddt"] = True
                                 st.session_state["molecule_title"] = f"Modelo IA ({up_ai_struct.name})"
                                 st.session_state.pop("rec_prep", None)
                                 st.session_state.pop("lig_prep", None)
@@ -4518,7 +5059,10 @@ echo "¡Completado!"
             elif color_opt == "Propiedad del residuo":
                 st.caption("🟠 Hidrofóbico · 🟢 Polar · 🔵 Básico (+) · 🔴 Ácido (−)")
             elif color_opt == "Factor B":
-                st.caption("🔴 B alto (móvil) → 🔵 B bajo (rígido)")
+                if st.session_state.get("is_plddt", False):
+                    st.caption("🔴 pLDDT bajo (<50) → 🔵 pLDDT alto (>90) [Escala IA detectada]")
+                else:
+                    st.caption("🔴 B alto (móvil, ≥80 Å²) → 🔵 B bajo (rígido, ≤10 Å²)")
 
             # ---- Interacciones ligando–proteína ----
             inter_data = None
@@ -5194,12 +5738,8 @@ with tab3:
                     f"num_modes = 9\n"
                 )
                 st.session_state["box_params"] = ((cx, cy, cz), (sx, sy, sz))
-                st.code(cfg, language="ini")
-                
-                st.download_button("📥 Descargar config de Vina (.txt)", cfg.encode(),
-                                   file_name=f"{pdb_name}_{dock_name}_vina_config.txt")
-                
-                # --- SECCIÓN HPC / SLURM PARA VINA (MASIVO vs. INDIVIDUAL) ---
+
+                # --- SECCIÓN DE EXPORTACIÓN Y EJECUCIÓN (BATCH vs. INDIVIDUAL) ---
                 st.markdown("---")
                 stored_ext3 = st.session_state.get("ext_prep")
                 ok_multi_ligs = (
@@ -5207,7 +5747,10 @@ with tab3:
                     if (stored_ext3 and st.session_state.get("lig_source", "").startswith(("Archivo", "SMILES")))
                     else []
                 )
-    
+
+                rec_stored3 = st.session_state.get("rec_prep")
+                rec_pdbqt3 = rec_stored3[1]["pdbqt"] if rec_stored3 else None
+
                 if len(ok_multi_ligs) >= 2:
                     st.markdown(f"##### 🚀 Cribado Virtual Masivo en HPC ({len(ok_multi_ligs)} ligandos preparados)")
                     st.caption(
@@ -5215,7 +5758,7 @@ with tab3:
                         "con todos los `.pdbqt`, el receptor, la caja actual, un **SLURM Job Array** (`run_vina_hpc.sh`) "
                         "y `run_vina.py --summarize` para obtener `ranking_vina.csv`."
                     )
-    
+
                     bv1, bv2, bv3 = st.columns(3)
                     with bv1:
                         exh_batch = st.number_input(
@@ -5231,34 +5774,32 @@ with tab3:
                             help="Limita cuántas tareas del Job Array corren a la vez en la cola."
                         )
                     with bv3:
-                      part_batch = st.text_input(
-                          "Partición SLURM (opcional):",
-                          value="",
-                          placeholder="ej. standard",
-                          key=f"batch_part_{pdb_name}"
-                      ).strip()
-    
-                    rec_stored3 = st.session_state.get("rec_prep")
-                    rec_pdbqt3 = rec_stored3[1]["pdbqt"] if rec_stored3 else None
+                        part_batch = st.text_input(
+                            "Partición SLURM (opcional):",
+                            value="",
+                            placeholder="ej. standard",
+                            key=f"batch_part_{pdb_name}"
+                        ).strip()
+
                     if not rec_pdbqt3:
                         st.warning(
                             "⚠️ Aún no has preparado el receptor en esta sesión: el paquete incluirá los "
-                            "ligandos y scripts, pero recuerda pulsar «Preparar receptor» antes para que "
-                            f"`{pdb_name}_receptor.pdbqt` se incluya automáticamente en el ZIP."
+                            "ligandos y scripts, pero pulsa «Preparar receptor» arriba para incluir también "
+                            f"`{pdb_name}_receptor.pdbqt` en el ZIP."
                         )
-    
+
                     batch_files = build_batch_vina_package(
                         pdb_name=pdb_name,
                         ok_ligands=ok_multi_ligs,
                         receptor_pdbqt=rec_pdbqt3,
                         box_center=(cx, cy, cz),
                         box_size=(sx, sy, sz),
-                        partition=part_batch.strip(),
+                        partition=part_batch,
                         exhaustiveness=exh_batch,
                         num_modes=9,
                         max_concurrent=max_jobs,
                     )
-    
+
                     st.download_button(
                         label=f"📦 Descargar Paquete Cribado Masivo HPC ({len(ok_multi_ligs)} ligandos + Job Array .zip)",
                         data=zip_bytes(batch_files),
@@ -5268,14 +5809,45 @@ with tab3:
                         width='stretch',
                         key=f"dl_batch_vina_{pdb_name}_{len(ok_multi_ligs)}"
                     )
-    
+
                 else:
-                    st.markdown("##### 🖥️ Script Generador de Configuración para Superordenador (HPC)")
-                    st.caption("Configura el entorno SLURM para enviar este docking individual a ejecución desatendida en el clúster.")
-    
-                    col_part, col_btn = st.columns([1, 1], vertical_alignment="bottom")
-    
-                    with col_part:
+                    st.markdown("##### ⚙️ Modo de cálculo y generación de paquete (PC local + SLURM)")
+
+                    calc_mode_label = st.radio(
+                        "Tipo de cálculo con AutoDock Vina:",
+                        [
+                            "Docking completo (búsqueda conformacional global)",
+                            "Re-puntuación local / Minimización (--score_only + --local_only)"
+                        ],
+                        horizontal=True,
+                        key=f"vina_calc_mode_{pdb_name}"
+                    )
+                    is_local_mode = calc_mode_label.startswith("Re-puntuación")
+
+                    if is_local_mode:
+                        st.info(
+                            "💡 **Modo Re-puntuación / Minimización local:** Ideal para complejos predichos por **Boltz-2 / AlphaFold 3** "
+                            "o poses cristalográficas. Evalúa la energía física (ΔG) de la pose exacta (`--score_only`) "
+                            "y relaja localmente pequeños choques estéricos (`--local_only`) sin sacar el ligando del bolsillo."
+                        )
+                        if st.session_state.get("lig_source", "").startswith(("Archivo", "SMILES")):
+                            st.warning(
+                                "⚠️ Has cargado un ligando externo desde archivo/SMILES: asegúrate de que conserve "
+                                "las coordenadas 3D dentro del bolsillo (p. ej. un `.sdf`/`.pdb` extraído de Boltz-2), "
+                                "ya que `--local_only` no busca el sitio activo desde cero."
+                            )
+
+                    # Recuperar ligando .pdbqt preparado si existe en sesión
+                    lig_pdbqt3 = None
+                    if st.session_state.get("lig_source", "").startswith("Ligando cristalográfico"):
+                        l_s = st.session_state.get("lig_prep")
+                        if l_s:
+                            lig_pdbqt3 = l_s[1]["pdbqt"]
+                    elif ok_multi_ligs:
+                        lig_pdbqt3 = ok_multi_ligs[0]["pdbqt"]
+
+                    c_opt1, c_opt2 = st.columns([1, 1], vertical_alignment="bottom")
+                    with c_opt1:
                         hpc_partition_vina = st.text_input(
                             "Partición SLURM (opcional):",
                             value="",
@@ -5283,101 +5855,74 @@ with tab3:
                             key=f"vina_part_{pdb_name}",
                             help="Déjalo en blanco para usar la cola por defecto del clúster."
                         ).strip()
+                    with c_opt2:
+                        if not is_local_mode:
+                            exh_single = st.number_input(
+                                "Exhaustiveness:",
+                                min_value=4, max_value=64, value=8, step=4,
+                                key=f"single_exh_{pdb_name}"
+                            )
+                        else:
+                            exh_single = 8
 
-                    part_line_vina = f"#SBATCH --partition={hpc_partition_vina}\n" if hpc_partition_vina else ""
-                    vina_slurm = f"""#!/bin/bash
-{part_line_vina}#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=8G
-#SBATCH --time=02:00:00
-#SBATCH --job-name=vina_{pdb_name}_{dock_name}
-#SBATCH --output=vina_{pdb_name}_{dock_name}_%j.out
-#SBATCH --error=vina_{pdb_name}_{dock_name}_%j.err
+                    single_files, cfg_preview, sh_name = build_single_vina_package(
+                        pdb_name=pdb_name,
+                        dock_name=dock_name,
+                        box_center=(cx, cy, cz),
+                        box_size=(sx, sy, sz),
+                        mode="local" if is_local_mode else "full",
+                        receptor_pdbqt=rec_pdbqt3,
+                        ligand_pdbqt=lig_pdbqt3,
+                        partition=hpc_partition_vina,
+                        exhaustiveness=exh_single,
+                        num_modes=9,
+                    )
 
-set -euo pipefail
+                    st.code(cfg_preview, language="ini")
 
-# Evitar boost::thread_resource_error en Vina 1.1.2 por stack unlimited
-ulimit -s 8192
-
-# 1. Cargar el módulo de AutoDock Vina del sistema
-module purge
-module load AutoDock-Vina/1.2.5 2>/dev/null || \\
-module load AutoDock-Vina/1.2.3 2>/dev/null || \\
-module load AutoDock-Vina/1.1.2-linux_x86 2>/dev/null || \\
-module load autodock-vina
-
-# 2. Definir nombres de los ficheros clave
-receptor={pdb_name}_receptor.pdbqt
-ligand={dock_name}.pdbqt
-config_file={pdb_name}_{dock_name}_vina_config.txt
-output={dock_name}_out.pdbqt
-log_file="{dock_name}_vina.log"
-
-echo "Iniciando trabajo de AutoDock Vina en el supercomputador ($(hostname))"
-
-# 3. Crear espacio temporal en el disco rápido (scratch) del nodo de cálculo
-export SCRATCH_DIR=/scratch/${{USER}}/${{SLURM_JOB_ID}}
-mkdir -p ${{SCRATCH_DIR}}
-trap 'rm -rf "${{SCRATCH_DIR}}"' EXIT
-echo "Directorio temporal scratch: ${{SCRATCH_DIR}}"
-
-# 4. Copiar los archivos de entrada al directorio scratch
-echo "Copiando archivos de entrada al directorio scratch..."
-cp ${{SLURM_SUBMIT_DIR}}/${{receptor}} ${{SCRATCH_DIR}}/
-cp ${{SLURM_SUBMIT_DIR}}/${{ligand}} ${{SCRATCH_DIR}}/
-cp ${{SLURM_SUBMIT_DIR}}/${{config_file}} ${{SCRATCH_DIR}}/
-
-# 5. Entrar al directorio scratch para procesar los datos allí
-cd ${{SCRATCH_DIR}}
-
-# 6. Ejecutar AutoDock Vina
-echo "Ejecutando AutoDock Vina con ${{SLURM_CPUS_PER_TASK:-4}} CPUs..."
-time vina --config "${{config_file}}" --cpu "${{SLURM_CPUS_PER_TASK:-4}}" | tee "${{log_file}}"
-
-# 7. Copiar resultados de vuelta (solo se alcanza si vina terminó sin errores)
-cp "${{output}}" "${{log_file}}" "${{SLURM_SUBMIT_DIR}}/"
-
-echo "¡Trabajo finalizado con éxito!"
-"""
-
-                    with col_btn:
-                        st.download_button(
-                            label="📥 Descargar script SLURM para Vina (.sh)",
-                            data=vina_slurm.encode(),
-                            file_name=f"run_vina_{pdb_name}_{dock_name}.sh",
-                            mime="text/x-sh",
-                            width='stretch',
-                            type="primary"
+                    missing_items = []
+                    if not rec_pdbqt3:
+                        missing_items.append(f"`{pdb_name}_receptor.pdbqt` (pulsa «Preparar receptor»)")
+                    if not lig_pdbqt3:
+                        missing_items.append(f"`{dock_name}.pdbqt` (pulsa «Preparar ligando»)")
+                    if missing_items:
+                        st.warning(
+                            "⚠️ Aún no has preparado: " + " y ".join(missing_items) + ". "
+                            "El ZIP incluirá los scripts y la configuración, pero prepáralos arriba si quieres que vayan ya empaquetados."
                         )
-                    
-                    with st.expander("📖 Cómo ejecutar este cálculo (PC local vs. Clúster SLURM)"):
+
+                    pkg_tag = "rescore" if is_local_mode else "vina"
+                    btn_label = (
+                        f"📦 Descargar Paquete Re-puntuación Local ({pdb_name}_{dock_name}_{pkg_tag}.zip)"
+                        if is_local_mode else
+                        f"📦 Descargar Paquete Docking Vina ({pdb_name}_{dock_name}_{pkg_tag}.zip)"
+                    )
+
+                    st.download_button(
+                        label=btn_label,
+                        data=zip_bytes(single_files),
+                        file_name=f"{pdb_name}_{dock_name}_{pkg_tag}.zip",
+                        mime="application/zip",
+                        type="primary",
+                        width='stretch',
+                        key=f"dl_single_pkg_{pdb_name}_{dock_name}_{pkg_tag}"
+                    )
+
+                    with st.expander("📖 Contenido del ZIP y cómo ejecutarlo (PC local vs. Clúster SLURM)"):
+                        included_list = "\n".join(f"* `{fn}`" for fn in single_files.keys())
                         st.markdown(
-                            f"**Archivos necesarios en la misma carpeta:**\n"
-                            f"* `{pdb_name}_receptor.pdbqt` *(descargado arriba en Receptor)*\n"
-                            f"* `{dock_name}.pdbqt` *(descargado arriba en Ligando)*\n"
-                            f"* `{pdb_name}_{dock_name}_vina_config.txt`\n\n"
+                            f"**Archivos incluidos en el `.zip`:**\n{included_list}\n\n"
                             f"#### 1. Ejecución en PC local\n"
-                            f"Abre una terminal en la carpeta con los tres archivos y ejecuta:\n"
-                            f"* **En Linux / macOS** (con `vina` instalado en el sistema):\n"
-                            f"  ```bash\n"
-                            f"  vina --config {pdb_name}_{dock_name}_vina_config.txt\n"
-                            f"  ```\n"
-                            f"* **En Windows** (si tienes el ejecutable descargado en la misma carpeta):\n"
-                            f"  ```powershell\n"
-                            f"  .\\vina_1.2.7_win.exe --config {pdb_name}_{dock_name}_vina_config.txt\n"
-                            f"  ```\n"
-                            f"*(Opcional: añade `--cpu 4` para usar 4 núcleos. El resultado se guardará en `{dock_name}_out.pdbqt`).*\n\n"
-                            f"#### 2. Ejecución en clúster HPC (SLURM)\n"
-                            f"Sube los tres archivos junto con `run_vina_{pdb_name}_{dock_name}.sh` al clúster y envía el trabajo a la cola:\n"
+                            f"Descomprime el ZIP y ejecuta en esa carpeta (si estás en Windows, coloca `vina_1.2.7_win.exe` dentro de la misma carpeta):\n"
                             f"```bash\n"
-                            f"sbatch run_vina_{pdb_name}_{dock_name}.sh\n"
+                            f"python run_vina.py\n"
+                            f"```\n\n"
+                            f"#### 2. Ejecución en clúster HPC (SLURM)\n"
+                            f"Sube los archivos descomprimidos al clúster y envía el trabajo a la cola:\n"
+                            f"```bash\n"
+                            f"sbatch {sh_name}\n"
                             f"```"
                         )
-
-                st.caption("Receptor y ligando cristalográfico comparten las coordenadas del PDB original. "
-                           "Un ligando externo se acopla con esta misma caja. Con varios ligandos usa "
-                           "`vina --batch` (sin `ligand`/`out`) y `--dir`.")
             else:
                 st.warning("⚠️ No se encontraron coordenadas atómicas válidas para calcular la caja de docking.")
             
