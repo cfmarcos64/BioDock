@@ -922,6 +922,18 @@ def simple_color(mode, rmin, rmax):
     return {'colorscheme': {'prop': 'resi', 'gradient': 'roygb', 'min': rmin, 'max': rmax}}
 
 
+def apply_plddt_colors(view, base, style_type):
+    """Aplica la paleta oficial de AlphaFold/Boltz por rangos de B-factor."""
+    bands = [
+        ([90, 100], '#0053D6'),  # Muy alta (>90) - Azul oscuro
+        ([70, 90],  '#65CBF3'),  # Alta (70-90) - Azul claro / Cian
+        ([50, 70],  '#FFDB13'),  # Baja (50-70) - Amarillo
+        ([0, 50],   '#FF7D45'),  # Muy baja (<50) - Naranja
+    ]
+    for b_range, hex_color in bands:
+        view.setStyle(dict(base, b=b_range), style_dict(style_type, {'color': hex_color}))
+
+
 def build_3dmol_view(pdb_str, ligand_str, style_type, color_mode, show_protein, show_ligand,
                      rmin, rmax, surf_opacity, show_pocket, outline, spin, inter=None, cofactors=()):
     view = py3Dmol.view(width=700, height=560)
@@ -951,8 +963,11 @@ def build_3dmol_view(pdb_str, ligand_str, style_type, color_mode, show_protein, 
             view.setStyle(base, style_dict(style_type, {'color': '#9aa0aa'}))
             for resns, col in PROPERTY_GROUPS:
                 view.setStyle(dict(base, resn=resns), style_dict(style_type, {'color': col}))
+        elif color_mode == "Factor B" and st.session_state.get("is_plddt", False):
+            apply_plddt_colors(view, base, style_type)
         else:
             view.setStyle(base, style_dict(style_type, simple_color(color_mode, rmin, rmax)))
+            
 
         # Aguas e iones conservados -> esferas pequeñas
         view.addStyle({'model': prot_idx, 'resn': sorted(WATER_NAMES)},
