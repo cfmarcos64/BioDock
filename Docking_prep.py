@@ -6099,7 +6099,7 @@ with tab3:
                 if len(ok_multi_ligs) >= 2:
                     st.markdown(f"##### 🚀 Cribado Virtual Masivo en HPC / PC local ({len(ok_multi_ligs)} ligandos preparados)")
                     st.caption(
-                        "Se han detectado múltiples ligandos externos. Genera un paquete ZIP listo para clúster HPC o PC local"
+                        "Se han detectado múltiples ligandos externos. Genera un paquete ZIP listo para clúster HPC o PC local "
                         "con todos los `.pdbqt`, el receptor, la caja actual, un **SLURM Job Array** (`run_vina_hpc.sh`) "
                         "y `run_vina.py --summarize` para obtener `ranking_vina.csv`."
                     )
