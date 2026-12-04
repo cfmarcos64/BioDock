@@ -4613,7 +4613,7 @@ with tab1:
                 "Método de entrada:",
                 ["Código PDB (Ej. 1HSG, 4AKE)",
                  "Subir archivo local (.pdb / .cif)",
-                 "Secuencia de aminoácidos (Generar scripts para HPC)",
+                 "Secuencia de aminoácidos (Generar scripts para HPC / Colab)",
                  "Auditor de Confianza IA (Boltz-2 / AlphaFold 3)"],
                 key="input_method"
             )
@@ -4694,8 +4694,8 @@ with tab1:
                 else:
                     st.caption("Formatos soportados: `.pdb`, `.ent`, `.cif` o `.mmcif` (RCSB, Boltz-2, AlphaFold 3, modelos homólogos).")
 
-            elif input_method == "Secuencia de aminoácidos (Generar scripts para HPC)":
-                st.markdown("### 🧬 Generador Multi-Entidad para Superordenador (HPC)")
+            elif input_method == "Secuencia de aminoácidos (Generar scripts para HPC / Colab)":
+                st.markdown("### 🧬 Generador Multi-Entidad para Superordenador (HPC / Colab)")
                 st.info(
                     "Configura complejos monoméricos, homodímeros, complejos proteína–proteína o "
                     "proteína–ligando para **Boltz-2**, **AlphaFold2** y **Rosetta**."
@@ -4832,7 +4832,7 @@ with tab1:
                     boltz_yaml = "\n".join(yaml_lines) + "\n"
 
                     st.markdown("---")
-                    st.markdown("#### 📦 Archivos listos para descargar y ejecutar en tu HPC:")
+                    st.markdown("#### 📦 Archivos listos para descargar y ejecutar en HPC o Colab:")
 
                     with st.expander("👁️ Vista previa del archivo `.yaml` (Boltz-2)", expanded=True):
                         st.code(boltz_yaml, language="yaml")
@@ -6097,9 +6097,9 @@ with tab3:
                 rec_pdbqt3 = rec_stored3[1]["pdbqt"] if rec_stored3 else None
 
                 if len(ok_multi_ligs) >= 2:
-                    st.markdown(f"##### 🚀 Cribado Virtual Masivo en HPC ({len(ok_multi_ligs)} ligandos preparados)")
+                    st.markdown(f"##### 🚀 Cribado Virtual Masivo en HPC / PC local ({len(ok_multi_ligs)} ligandos preparados)")
                     st.caption(
-                        "Se han detectado múltiples ligandos externos. Genera un paquete ZIP listo para tu clúster HPC "
+                        "Se han detectado múltiples ligandos externos. Genera un paquete ZIP listo para clúster HPC o PC local"
                         "con todos los `.pdbqt`, el receptor, la caja actual, un **SLURM Job Array** (`run_vina_hpc.sh`) "
                         "y `run_vina.py --summarize` para obtener `ranking_vina.csv`."
                     )
@@ -6146,7 +6146,7 @@ with tab3:
                     )
 
                     st.download_button(
-                        label=f"📦 Descargar Paquete Cribado Masivo HPC ({len(ok_multi_ligs)} ligandos + Job Array .zip)",
+                        label=f"📦 Descargar Paquete Cribado Masivo HPC / PC local ({len(ok_multi_ligs)} ligandos + Job Array .zip)",
                         data=zip_bytes(batch_files),
                         file_name=f"{pdb_name}_batch_vina_{len(ok_multi_ligs)}ligs.zip",
                         mime="application/zip",
@@ -6534,7 +6534,7 @@ with tab5:
     else:
         cry6 = st.session_state.get("lig_prep")
         ext6 = st.session_state.get("ext_prep")
-        kinds = ["Complejo con pose externa / docking del HPC"]
+        kinds = ["Complejo con pose externa / resultados del docking"]
         if cry6:
             kinds.append("Complejo con el ligando cristalográfico preparado")
         kinds.append("Solo proteína (apo)")
