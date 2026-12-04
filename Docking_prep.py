@@ -3686,6 +3686,92 @@ def zip_bytes(files):
     return buf.getvalue()
 
 
+def make_colab_notebook(cells_spec):
+    """
+    Construye un Jupyter Notebook (.ipynb, nbformat 4.5) válido para Google Colab
+    a partir de una lista de tuplas (tipo, codigo_o_markdown), donde tipo es 'code' o 'markdown'.
+    """
+    cells = []
+    for idx, (ctype, text) in enumerate(cells_spec):
+        lines = [line + "\n" for line in text.rstrip("\n").splitlines()]
+        if lines:
+            lines[-1] = lines[-1].rstrip("\n")
+        cell = {
+            "cell_type": ctype,
+            "id": f"biodock_{idx:03d}",
+            "metadata": {},
+            "source": lines,
+        }
+        if ctype == "code":
+            cell["execution_count"] = None
+            cell["outputs"] = []
+        cells.append(cell)
+
+    nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "colab": {
+                "provenance": [],
+                "gpuType": "T4"
+            },
+            "kernelspec": {
+                "name": "python3",
+                "display_name": "Python 3"
+            },
+            "language_info": {
+                "name": "python"
+            }
+        },
+        "cells": cells
+    }
+    return json.dumps(nb, indent=2, ensure_ascii=False)
+
+
+def build_boltz_colab_notebook(protein_tag, boltz_yaml):
+    """Genera un cuaderno .ipynb autocontenido para ejecutar Boltz-2 en Google Colab con GPU."""
+    cells = [
+        ("markdown", f"# 🧬 Predicción Biomolecular con Boltz-2 — BioDock Studio\n"
+                     f"**Trabajo:** `{protein_tag}`\n\n"
+                     f"### Instrucciones rápidas en Google Colab:\n"
+                     f"1. Ve al menú **Entorno de ejecución → Cambiar tipo de entorno de ejecución** y selecciona **GPU T4** (o superior).\n"
+                     f"2. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
+                     f"3. Al finalizar, se descargará `{protein_tag}_boltz_results.zip` listo para auditarlo en la Pestaña 1 (*Auditor de Confianza IA*) de **BioDock Studio**."),
+        ("code", "# 1. Verificar GPU asignada en Colab\n"
+                 "!nvidia-smi"),
+        ("code", "# 2. Instalar Boltz-2\n"
+                 "!pip install -q boltz"),
+        ("code", f"# 3. Escribir configuración YAML generada por BioDock Studio\n"
+                 f"yaml_content = {boltz_yaml!r}\n\n"
+                 f"with open('{protein_tag}.yaml', 'w', encoding='utf-8') as f:\n"
+                 f"    f.write(yaml_content)\n\n"
+                 f"print('Archivo {protein_tag}.yaml guardado correctamente:')\n"
+                 f"print(yaml_content)"),
+        ("code", f"# 4. Ejecutar predicción con Boltz-2 (usando servidor MSA remoto)\n"
+                 f"!boltz predict {protein_tag}.yaml \\\n"
+                 f"    --accelerator gpu \\\n"
+                 f"    --devices 1 \\\n"
+                 f"    --use_msa_server \\\n"
+                 f"    --out_dir ./out"),
+        ("code", f"# 5. Empaquetar y descargar resultados (.cif, confidence_*.json, affinity_*.json)\n"
+                 f"import shutil\n"
+                 f"from pathlib import Path\n\n"
+                 f"zip_base = '{protein_tag}_boltz_results'\n"
+                 f"if Path('./out').exists():\n"
+                 f"    shutil.make_archive(zip_base, 'zip', './out')\n"
+                 f"    print(f'Paquete generado: {{zip_base}}.zip')\n"
+                 f"    try:\n"
+                 f"        from google.colab import files\n"
+                 f"        files.download(f'{{zip_base}}.zip')\n"
+                 f"    except ImportError:\n"
+                 f"        print('Descarga el archivo desde el panel de archivos de la izquierda.')\n"
+                 f"else:\n"
+                 f"    print('Error: No se encontró la carpeta ./out. Revisa la salida del paso 4.')")
+    ]
+    return make_colab_notebook(cells)
+
+
+
 # --- EXPORTACIÓN A OPENMM ---
 
 OPENMM_WATERS = {
@@ -4004,6 +4090,61 @@ fi
 python3 -u run_openmm.py
 """
 
+
+def build_openmm_colab_notebook(job_name="openmm_md", has_ligand=False):
+    """Genera un cuaderno .ipynb listo para ejecutar el paquete OpenMM en Google Colab con GPU."""
+    pkg_list = "openmm openmmforcefields openff-toolkit ambertools mdtraj" if has_ligand else "openmm mdtraj"
+    cells = [
+        ("markdown", f"# ⚡ Dinámica Molecular con OpenMM — BioDock Studio\n"
+                     f"**Simulación:** `{job_name}`\n\n"
+                     f"### Cómo ejecutar este cuaderno en Google Colab:\n"
+                     f"1. Activa la aceleración por hardware: **Entorno de ejecución → Cambiar tipo de entorno de ejecución → GPU T4**.\n"
+                     f"2. Ejecuta la **Celda 1** para instalar OpenMM con soporte CUDA (el entorno se reiniciará automáticamente una vez).\n"
+                     f"3. Tras el reinicio, ejecuta las celdas **2, 3 y 4**.\n"
+                     f"   * *Nota:* Si abriste este `.ipynb` directamente en Colab sin subir el resto de archivos, la Celda 3 te pedirá subir el archivo `.zip` descargado desde BioDock Studio."),
+        ("code", "# 1. Instalar Conda + OpenMM con soporte CUDA en Google Colab\n"
+                 "# (Al terminar esta celda, Colab reiniciará el kernel automáticamente; es normal)\n"
+                 "!pip install -q condacolab\n"
+                 "import condacolab\n"
+                 "condacolab.install_mambaforge()"),
+        ("code", f"# 2. Instalar OpenMM y herramientas de análisis (MDTraj)\n"
+                 f"!mamba install -y -q -c conda-forge {pkg_list}\n"
+                 f"!nvidia-smi"),
+        ("code", "# 3. Comprobar archivos del paquete (o subir el .zip de BioDock Studio si faltan)\n"
+                 "import os, zipfile\n\n"
+                 "if not os.path.exists('run_openmm.py'):\n"
+                 "    from google.colab import files\n"
+                 "    print('Sube el archivo .zip descargado desde la pestaña OpenMM de BioDock Studio:')\n"
+                 "    uploaded = files.upload()\n"
+                 "    for fname in uploaded:\n"
+                 "        if fname.endswith('.zip'):\n"
+                 "            with zipfile.ZipFile(fname, 'r') as zf:\n"
+                 "                zf.extractall('.')\n"
+                 "            print(f'Extraído: {fname}')\n"
+                 "else:\n"
+                 "    print('Archivos de entrada detectados en el directorio actual.')"),
+        ("code", "# 4. Ejecutar simulación de Dinámica Molecular y post-procesado (.xvg + dry)\n"
+                 "!python3 -u run_openmm.py"),
+        ("code", f"# 5. Empaquetar y descargar trayectorias ligeras y métricas .xvg\n"
+                 f"import glob, zipfile\n\n"
+                 f"out_zip = '{job_name}_resultados_md.zip'\n"
+                 f"patterns = ['*.xvg', 'md_dry.pdb', 'md_dry.xtc', 'md_final.pdb', '*_scalars.csv']\n"
+                 f"to_pack = []\n"
+                 f"for pat in patterns:\n"
+                 f"    to_pack.extend(glob.glob(pat))\n\n"
+                 f"with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
+                 f"    for f in sorted(set(to_pack)):\n"
+                 f"        zf.write(f)\n"
+                 f"        print('Añadido:', f)\n\n"
+                 f"try:\n"
+                 f"    from google.colab import files\n"
+                 f"    files.download(out_zip)\n"
+                 f"except ImportError:\n"
+                 f"    print(f'Resultados guardados en {{out_zip}}')")
+    ]
+    return make_colab_notebook(cells)
+
+
 def build_openmm_package(p, protein_pdb, ligand_sdf=None, job_name="openmm_md"):
     """Crea el diccionario de archivos para el paquete descargable de OpenMM."""
     prot_lines = [l for l in protein_pdb.splitlines() if l.startswith(("ATOM", "HETATM", "TER"))]
@@ -4039,6 +4180,7 @@ Requisitos: OpenMM (conda install -c conda-forge openmm openmmforcefields openff
         "protein_amber.pdb": prot_txt,
         "run_openmm.py": build_openmm_script(p, has_ligand),
         "run_openmm.sh": build_openmm_slurm(job_name=job_name, partition=p.get("partition", "")),
+        f"{job_name}_Colab.ipynb": build_openmm_colab_notebook(job_name=job_name, has_ligand=has_ligand),
         "README.md": readme_text,
     }
     if has_ligand:
@@ -4251,13 +4393,186 @@ AA_3TO1 = {
 WATER_NAMES = {"HOH", "WAT", "DOD", "H2O"}
 COMMON_IONS = {"NA", "CL", "K", "MG", "ZN", "CA", "FE", "CU", "MN", "SO4", "PO4", "EDTA"}
 
+
+BIODOCK_USER_GUIDE_MD = """# 📘 Guía Rápida de Usuario — BioDock Studio
+
+**BioDock Studio** es una plataforma integral para inspeccionar estructuras biomoleculares, preparar cálculos de predicción con IA, docking molecular y dinámica molecular, y analizar sus resultados (tanto en PC local / Google Colab como en clústeres HPC con SLURM).
+
+---
+
+## 🗺️ Mapa de las 7 pestañas
+
+### 1. 👁️ Visor 3D & Preparación
+* **Carga de estructuras:**
+  * **Código PDB (RCSB):** Descarga directa por código de 4 caracteres (ej. `1HSG`).
+  * **Archivo local (`.pdb` / `.cif`):** Carga estructuras propias o modelos generados por IA.
+  * **Secuencia de aminoácidos (HPC / Colab):** Genera archivos `.yaml` multi-entidad (proteínas + ligandos SMILES), `.fasta`, scripts SLURM y cuadernos de Google Colab para **Boltz-2**, **AlphaFold2** y **Rosetta**.
+  * **Auditor de Confianza IA:** Evalúa modelos de **Boltz-2 / AlphaFold 3** (`.cif`/`.pdb` + `confidence_*.json` + `affinity_*.json`), mostrando `pTM`, `ipTM`, `pLDDT`, $\Delta G$ e $\text{IC}_{50}$ estimada, y permite cargar el modelo como estructura activa.
+* **Limpieza y filtrado:** Selección de cadenas, eliminación de aguas (`HOH`) e iones, y retención selectiva de cofactores esenciales (ej. `NAP`, `HEM`, `ZN`) para mantenerlos fijos en el receptor.
+* **Visor 3D e interacciones:** Representaciones *Cartoon*, superficie, bolsillo de unión, detección de interacciones con **PLIP** (puentes de H, hidrofóbicos, $\pi$-stacking, puentes salinos...), mapa 2D y exportación a **PNG**, **ChimeraX (`.cxc`)** y **PyMOL (`.pse`/`.pml`)**.
+
+### 2. 📊 Propiedades Fisicoquímicas & Secuencia
+* **Metadatos RCSB:** Método experimental, resolución, organismo, sistema de expresión y detección automática de proteínas de membrana.
+* **Análisis de secuencia:** Peso molecular, punto isoeléctrico ($pI$), índice de inestabilidad, aromaticidad, porcentaje de hélice $\alpha$ / lámina $\beta$ y exportación a **FASTA**.
+
+### 3. 🧪 Preparación Docking (Vina)
+* **Preparación del ligando:** Protonación a pH fisiológico, asignación de órdenes de enlace desde SMILES, conformación 3D (ETKDG/MMFF94) y exportación a `.sdf` y `.pdbqt` (Meeko / Open Babel). Soporta ligandos cristalográficos, archivos múltiples (`.sdf`, `.mol2`, `.smi`) o SMILES pegados.
+* **Preparación del receptor:** Protonación avanzada con **PDB2PQR + PROPKA** (o rápida con Open Babel) y generación del receptor rígido `.pdbqt` incluyendo cofactores conservados.
+* **Caja de docking (*Grid Box*) y exportación:** Ajuste visual interactivo de centro y dimensiones, cálculo de volumen y descarga de paquetes `.zip` listos para correr en **PC local** (`run_vina.py`) o **clúster HPC** (`SLURM` / *Job Array*), tanto en modo **docking global** como **re-puntuación / minimización local** (`--score_only` + `--local_only`).
+
+### 4. 📈 Resultados de Docking
+* Lectura de poses de salida (`.pdbqt`, `.sdf`, `.pdb`), tabla de energías ($\Delta G$ en kcal/mol) y constante de inhibición estimada ($K_i$).
+* Cálculo de **RMSD** frente al ligando cristalográfico (validación de *redocking*, criterio $\le 2.0\text{ \AA}$).
+* Inspección 3D y mapa 2D de interacciones pose a pose, matriz comparativa residuos $\times$ poses y exportación a PNG, ChimeraX o PyMOL.
+
+### 5. 🧬 GROMACS (Dinámica Molecular)
+* Genera un paquete completo y reanudable (`run_gromacs.sh`) con nomenclatura AMBER (`HID`/`HIE`/`HIP`/`ASH`/`GLH`/`CYX`), parametrización de ligando (`acpype` + GAFF2/AM1-BCC), archivos `.mdp` (minimización, NVT, NPT y producción) y post-procesado automático a `md_dry.pdb`, `md_dry.xtc` y métricas `.xvg`.
+
+### 6. ⚡ OpenMM (Dinámica Molecular en GPU)
+* Genera un paquete Python (`run_openmm.py`) equivalente al protocolo de GROMACS usando campos de fuerza AMBER + **OpenFF 2.1.0** para el ligando, preparado para ejecutar en **GPU local**, **SLURM** o **Google Colab** (`.ipynb`), generando al final los mismos archivos `.xvg` y trayectorias sin agua.
+
+### 7. 📉 Análisis DM (`.xvg`)
+* Sube los archivos `.xvg` generados por GROMACS u OpenMM (`rmsd_protein.xvg`, `rmsd_ligand.xvg`, `rmsf.xvg`, `gyrate.xvg`, `hbond.xvg`...).
+* Calcula automáticamente medias y desviaciones estándar en la fase estacionaria, exporta el resumen estadístico a `.csv` y genera gráficas listas para publicación en **PNG (300 DPI)** y **SVG vectorial**.
+
+---
+
+## 🔄 Flujos de trabajo recomendados
+
+1. **Predicción con IA → Validación física:**
+   * Pestaña 1 (Secuencias → Boltz-2) → Auditor de Confianza IA → Cargar modelo activo → Pestaña 3 (Re-puntuación local Vina) o Pestaña 5/6 (Dinámica Molecular).
+2. **Docking clásico y Cribado Virtual:**
+   * Pestaña 1 (Cargar PDB y limpiar) → Pestaña 3 (Preparar receptor, ligandos y caja → descargar `.zip`) → Ejecutar Vina → Pestaña 4 (Analizar poses y RMSD).
+3. **Dinámica Molecular y Análisis:**
+   * Pestaña 3 (Preparar receptor con PDB2PQR/PROPKA) → Pestaña 5 (GROMACS) o Pestaña 6 (OpenMM) → Ejecutar simulación → Pestaña 7 (Subir `.xvg` y exportar figuras).
+"""
+
+
+def guide_md_to_html(md_text):
+    """Convierte Markdown básico (#, ##, ###, **, *, listas, ---, `code`) a HTML limpio sin dependencias."""
+    import html as _h
+
+    def _inline(txt):
+        # 1. Convertir restos de LaTeX simple ($...$) a Unicode limpio
+        txt = txt.replace("\r", "\\r")
+        txt = re.sub(r"\$([^$]+)\$", lambda m: (
+            m.group(1)
+            .replace(r"\rightarrow", "→")
+            .replace(r"\Delta", "Δ")
+            .replace(r"\le", "≤")
+            .replace(r"\ge", "≥")
+            .replace(r"\times", "×")
+            .replace(r"\alpha", "α")
+            .replace(r"\beta", "β")
+            .replace(r"\pi", "π")
+            .replace(r"\AA", "Å")
+            .replace(r"\text{", "").replace("}", "")
+        ), txt)
+        # 2. Escapar HTML y transformar formato en línea de Markdown
+        txt = _h.escape(txt)
+        txt = re.sub(r"`([^`]+)`", r"<code>\1</code>", txt)
+        txt = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", txt)
+        txt = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", txt)
+        return txt
+
+    out = []
+    list_stack = []  # pila de niveles de indentación para listas anidadas
+
+    def _close_lists(target_indent=-1):
+        while list_stack and list_stack[-1] >= target_indent:
+            list_stack.pop()
+            out.append("</ul>")
+
+    for raw in md_text.splitlines():
+        s = raw.strip()
+        if not s:
+            _close_lists(0)
+            continue
+        if s == "---":
+            _close_lists(0)
+            out.append("<hr>")
+            continue
+        if s.startswith("### "):
+            _close_lists(0)
+            out.append(f"<h3>{_inline(s[4:])}</h3>")
+            continue
+        if s.startswith("## "):
+            _close_lists(0)
+            out.append(f"<h2>{_inline(s[3:])}</h2>")
+            continue
+        if s.startswith("# "):
+            _close_lists(0)
+            out.append(f"<h1>{_inline(s[2:])}</h1>")
+            continue
+
+        m_li = re.match(r"^(\s*)[*-]\s+(.*)$", raw)
+        if m_li:
+            indent = len(m_li.group(1))
+            if not list_stack or indent > list_stack[-1]:
+                list_stack.append(indent)
+                out.append("<ul>")
+            elif indent < list_stack[-1]:
+                _close_lists(indent + 1)
+                if not list_stack:
+                    list_stack.append(indent)
+                    out.append("<ul>")
+            out.append(f"<li>{_inline(m_li.group(2))}</li>")
+            continue
+
+        m_ol = re.match(r"^(\s*)\d+\.\s+(.*)$", raw)
+        if m_ol:
+            _close_lists(0)
+            out.append(f"<p style='margin-left:1rem;'><strong>•</strong> {_inline(m_ol.group(2))}</p>")
+            continue
+
+        _close_lists(0)
+        out.append(f"<p>{_inline(s)}</p>")
+
+    _close_lists(0)
+    body = "\n".join(out)
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Guía Rápida — BioDock Studio</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 880px;
+         margin: 2.5rem auto; padding: 0 1.5rem; line-height: 1.65; color: #1f2937; background: #ffffff; }}
+  h1 {{ color: #0f172a; border-bottom: 2px solid #14b8a6; padding-bottom: 0.4rem; }}
+  h2 {{ color: #0f766e; margin-top: 2rem; }}
+  h3 {{ color: #1e3a8a; margin-top: 1.4rem; }}
+  code {{ background: #f1f5f9; color: #0f172a; padding: 0.15rem 0.4rem; border-radius: 4px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }}
+  ul {{ padding-left: 1.4rem; margin: 0.4rem 0; }}
+  li {{ margin: 0.3rem 0; }}
+  hr {{ border: none; border-top: 1px solid #e2e8f0; margin: 1.8rem 0; }}
+</style>
+</head>
+<body>
+{body}
+</body>
+</html>"""
+
+
 # ==============================================================================
 # 3. PREPARACIÓN DE VARIABLES Y RENDERIZADO DE PESTAÑAS (TABS)
 # ==============================================================================
 
-# CABECERA GLOBAL (Título + Estructura activa)
+# CABECERA GLOBAL (Título + Botón de Ayuda + Estructura activa)
 
-st.title("🧬 BioDock Studio")
+col_title, col_help = st.columns([4.5, 1], vertical_alignment="center")
+with col_title:
+    st.title("🧬 BioDock Studio")
+with col_help:
+    st.download_button(
+        label="📘 Guía de ayuda (.html)",
+        data=guide_md_to_html(BIODOCK_USER_GUIDE_MD).encode("utf-8"),
+        file_name="BioDock_Studio_Guia_Usuario.html",
+        mime="text/html",
+        width="stretch",
+        help="Descarga una guía rápida con las funciones y flujos de trabajo de las 7 pestañas.",
+    )
 
 has_pdb = bool(st.session_state.get("raw_pdb"))
 raw_pdb = st.session_state.get("raw_pdb", "")
@@ -4569,7 +4884,14 @@ cd "${{SLURM_SUBMIT_DIR}}"
 rm -rf "${{WORK_DIR}}"
 exit $EXIT_CODE
 """
-                    col_b1, col_b2 = st.columns(2)
+                    boltz_ipynb = build_boltz_colab_notebook(protein_tag, boltz_yaml)
+                    boltz_zip = zip_bytes({
+                        f"{protein_tag}.yaml": boltz_yaml,
+                        f"run_boltz_{protein_tag}.sh": boltz_slurm,
+                        f"Boltz2_Colab_{protein_tag}.ipynb": boltz_ipynb,
+                    })
+
+                    col_b1, col_b2, col_b3 = st.columns(3)
                     with col_b1:
                         st.download_button(
                             label="📥 Descargar `config.yaml` (Boltz-2)",
@@ -4584,6 +4906,14 @@ exit $EXIT_CODE
                             data=boltz_slurm,
                             file_name=f"run_boltz_{protein_tag}.sh",
                             mime="text/x-sh",
+                            width='stretch'
+                        )
+                    with col_b3:
+                        st.download_button(
+                            label="📓 `Colab.ipynb` (Sin HPC)",
+                            data=boltz_ipynb.encode("utf-8"),
+                            file_name=f"Boltz2_Colab_{protein_tag}.ipynb",
+                            mime="application/x-ipynb+json",
                             width='stretch'
                         )
 
