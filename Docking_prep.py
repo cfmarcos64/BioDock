@@ -3409,6 +3409,8 @@ def pose_rows(poses, rmsds=None):
 
 # Este código viaja tal cual dentro del paquete (prepare_system.py): la app y el script del usuario usan la misma lógica.
 _GMX_HELPERS = r"""
+import json
+import os
 import re
 import sys
 
@@ -3458,6 +3460,32 @@ def _safe_last_resnum(atom_lines):
     return int(m.group()) if m else 0
 
 
+def _format_gro_line(resnum, resname, atomname, atom_serial, x_nm, y_nm, z_nm):
+    rn = (str(resname).strip() or "MOL")[:5]
+    an = (str(atomname).strip() or "X")[:5]
+    return f"{int(resnum) % 100000:5d}{rn:<5s}{an:>5s}{int(atom_serial) % 100000:5d}{float(x_nm):8.3f}{float(y_nm):8.3f}{float(z_nm):8.3f}"
+
+
+def _extract_coords_from_pdb(pdb_text, resname=""):
+    '''Extrae coordenadas (x, y, z en nm) y nombres de átomo de un PDB (opcionalmente filtrado por residuo).'''
+    target_res = (resname or "").strip().upper()
+    coords = []
+    for line in (pdb_text or "").splitlines():
+        if line.startswith(("ATOM  ", "HETATM")):
+            rn = line[17:20].strip().upper()
+            if target_res and rn and rn != target_res:
+                continue
+            an = line[12:16].strip() or "X"
+            try:
+                x_nm = float(line[30:38]) / 10.0
+                y_nm = float(line[38:46]) / 10.0
+                z_nm = float(line[46:54]) / 10.0
+            except ValueError:
+                continue
+            coords.append((an, x_nm, y_nm, z_nm))
+    return coords
+
+
 def merge_gro(protein_gro, ligand_gro, lig_resname="LIG"):
     '''Une las coordenadas del ligando a las de la proteína (caja de la proteína) y renumera los átomos.'''
     t1, a1, box1 = parse_gro(protein_gro)
@@ -3472,6 +3500,53 @@ def merge_gro(protein_gro, ligand_gro, lig_resname="LIG"):
         serial += 1
         out.append(f"{(last_res + 1) % 100000:5d}{lig_res:<5s}{l[10:15]}{serial % 100000:5d}{l[20:]}")
     return f"{t1}\n{len(out):5d}\n" + "\n".join(out) + f"\n{box1}\n"
+
+
+def append_molecules_to_gro(base_gro, blocks):
+    '''
+    Añade bloques de moléculas al final de un .gro conservando la caja original y renumerando átomos.
+    Cada bloque puede ser:
+      - (resname, count, gro_atom_lines)
+      - (resname, count, gro_atom_lines, per_line_res)
+    '''
+    title, atoms, box = parse_gro(base_gro)
+    out = []
+    serial = 0
+    last_res = 0
+    for l in atoms:
+        serial += 1
+        out.append(l[:15] + f"{serial % 100000:5d}" + l[20:])
+        m = re.search(r"\d+", l[:5])
+        if m:
+            last_res = int(m.group())
+
+    for block in blocks:
+        if len(block) == 4:
+            resname, count, mol_lines, per_line_res = block
+        else:
+            resname, count, mol_lines = block
+            per_line_res = False
+
+        rn = (str(resname).strip() or "MOL")[:5]
+        for _ in range(max(1, int(count))):
+            if per_line_res:
+                for ml in mol_lines:
+                    last_res += 1
+                    serial += 1
+                    if len(ml) >= 44:
+                        out.append(f"{last_res % 100000:5d}{rn:<5s}{ml[10:15]}{serial % 100000:5d}{ml[20:]}")
+                    else:
+                        out.append(_format_gro_line(last_res, rn, "X", serial, 0.0, 0.0, 0.0))
+            else:
+                last_res += 1
+                for ml in mol_lines:
+                    serial += 1
+                    if len(ml) >= 44:
+                        out.append(f"{last_res % 100000:5d}{rn:<5s}{ml[10:15]}{serial % 100000:5d}{ml[20:]}")
+                    else:
+                        out.append(_format_gro_line(last_res, rn, "X", serial, 0.0, 0.0, 0.0))
+
+    return f"{title}\n{len(out):5d}\n" + "\n".join(out) + f"\n{box}\n"
 
 
 def normalize_ligand_itp(itp_text, lig_resname="LIG", posre_name=None):
@@ -3497,22 +3572,157 @@ def normalize_ligand_itp(itp_text, lig_resname="LIG", posre_name=None):
     return text if text.endswith("\n") else text + "\n"
 
 
+def _insert_molecule_entry(text, mol_name, count):
+    entry = f"{mol_name:<18s}{int(count)}"
+    if re.search(rf"^\s*{re.escape(mol_name)}\s+\d+\s*$", text, flags=re.M):
+        return text
+    if not re.search(r"^\s*\[\s*molecules\s*\]\s*$", text, flags=re.M):
+        return text.rstrip("\n") + f"\n{entry}\n"
+
+    lines = text.splitlines()
+    out = []
+    in_mol = False
+    inserted = False
+    for line in lines:
+        s = line.strip()
+        if re.match(r"^\[\s*molecules\s*\]$", s):
+            in_mol = True
+            out.append(line)
+            continue
+        if in_mol and s.startswith("[") and s.endswith("]"):
+            if not inserted:
+                out.append(entry)
+                inserted = True
+            in_mol = False
+        out.append(line)
+    if not inserted:
+        out.append(entry)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
 def patch_topology(top_text, itp_name="LIG_GMX.itp", mol_name="LIG", count=1):
-    '''Incluye el itp del ligando tras el campo de fuerzas y añade el ligando a [ molecules ] (idempotente).'''
+    '''Incluye el itp tras el campo de fuerzas y añade la molécula a [ molecules ] (idempotente).'''
     text = top_text
     if f'#include "{itp_name}"' not in text:
         out, inserted = [], False
         for l in text.splitlines():
             out.append(l)
             if not inserted and "forcefield.itp" in l and l.strip().startswith("#include"):
-                out += ["", f"; Topología de {mol_name} (GAFF/GAFF2, generada con acpype)", f'#include "{itp_name}"']
+                out += ["", f"; Topología de {mol_name}", f'#include "{itp_name}"']
                 inserted = True
         if not inserted:
             raise ValueError("No se encontró el #include del campo de fuerzas en topol.top")
         text = "\n".join(out) + "\n"
-    if not re.search(rf"^\s*{re.escape(mol_name)}\s+\d+\s*$", text, flags=re.M):
-        text = text.rstrip("\n") + f"\n{mol_name:<18s}{int(count)}\n"
-    return text
+    return _insert_molecule_entry(text, mol_name, count)
+
+
+def add_cofactors_to_system(base_gro_text, top_text, cof_dir="cofactors_hpc"):
+    '''
+    Integra cofactores orgánicos (desde <cof_dir>/<MOL>.acpype/<MOL>_GMX.gro y _GMX.itp)
+    e iones monoatómicos (desde <cof_dir>/<ION>.itp y su PDB si existe) en base_gro y topol.top.
+    '''
+    clean_dir = (cof_dir or "cofactors_hpc").strip("/ ")
+    if not os.path.isdir(clean_dir):
+        return base_gro_text, top_text
+
+    readme_path = os.path.join(clean_dir, "README_COFACTORES.txt")
+    counts_from_readme = {}
+    if os.path.isfile(readme_path):
+        with open(readme_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^\s*([A-Za-z0-9_+-]+)\s+(\d+)\s*$", line)
+                if m:
+                    counts_from_readme[m.group(1).upper()] = int(m.group(2))
+
+    gro_blocks = []
+    itp_and_mols = []
+    seen_mols = set()
+
+    # 1) Cofactores orgánicos parametrizados con ACPYPE
+    for entry in sorted(os.listdir(clean_dir)):
+        if entry.endswith(".acpype"):
+            acp_dir = os.path.join(clean_dir, entry)
+            if not os.path.isdir(acp_dir):
+                continue
+            mol_base = entry[:-7].upper()
+            itp_cand = os.path.join(acp_dir, f"{mol_base}_GMX.itp")
+            gro_cand = os.path.join(acp_dir, f"{mol_base}_GMX.gro")
+            if not os.path.isfile(itp_cand):
+                itps = [f for f in os.listdir(acp_dir) if f.endswith("_GMX.itp")]
+                if itps:
+                    itp_cand = os.path.join(acp_dir, itps[0])
+            if not os.path.isfile(gro_cand):
+                gros = [f for f in os.listdir(acp_dir) if f.endswith("_GMX.gro")]
+                if gros:
+                    gro_cand = os.path.join(acp_dir, gros[0])
+
+            if os.path.isfile(itp_cand) and os.path.isfile(gro_cand):
+                with open(itp_cand, encoding="utf-8", errors="replace") as fh:
+                    itp_txt = fh.read()
+                m_type = re.search(r"^\s*\[\s*moleculetype\s*\]\s*\n\s*;\s*name\s+nrexcl\s*\n\s*([A-Za-z0-9_+-]+)", itp_txt, flags=re.M)
+                if not m_type:
+                    m_type = re.search(r"^\s*\[\s*moleculetype\s*\]\s*\n(?:\s*;[^\n]*\n)*\s*([A-Za-z0-9_+-]+)", itp_txt, flags=re.M)
+                mol_name = (m_type.group(1) if m_type else mol_base).upper()
+
+                with open(gro_cand, encoding="utf-8", errors="replace") as fh:
+                    _, mol_atoms, _ = parse_gro(fh.read())
+
+                cnt = counts_from_readme.get(mol_name, counts_from_readme.get(mol_base, 1))
+                rel_itp = os.path.relpath(itp_cand, ".").replace("\\", "/")
+                gro_blocks.append((mol_name, cnt, mol_atoms))
+                if mol_name not in seen_mols:
+                    itp_and_mols.append((rel_itp, mol_name, cnt))
+                    seen_mols.add(mol_name)
+
+    # 2) Iones monoatómicos con .itp directo en cofactors_hpc/
+    for fname in sorted(os.listdir(clean_dir)):
+        if fname.endswith(".itp"):
+            ion_itp_path = os.path.join(clean_dir, fname)
+            with open(ion_itp_path, encoding="utf-8", errors="replace") as fh:
+                ion_txt = fh.read()
+            m_type = re.search(r"^\s*\[\s*moleculetype\s*\]\s*\n(?:\s*;[^\n]*\n)*\s*([A-Za-z0-9_+-]+)", ion_txt, flags=re.M)
+            ion_name = (m_type.group(1) if m_type else fname[:-4]).upper()
+            if ion_name in seen_mols:
+                continue
+
+            atom_name = ion_name[:2] or "ION"
+            m_at = re.search(r"^\s*\[\s*atoms\s*\]\s*\n(?:\s*;[^\n]*\n)*\s*\d+\s+\S+\s+\d+\s+\S+\s+([A-Za-z0-9_+-]+)", ion_txt, flags=re.M)
+            if m_at:
+                atom_name = m_at.group(1)
+
+            cnt = max(1, int(counts_from_readme.get(ion_name, 1)))
+            coords = []
+            for cand_pdb in (f"{ion_name}_H.pdb", f"{ion_name}.pdb"):
+                p_path = os.path.join(clean_dir, cand_pdb)
+                if os.path.isfile(p_path):
+                    with open(p_path, encoding="utf-8", errors="replace") as pfh:
+                        coords = _extract_coords_from_pdb(pfh.read(), resname=ion_name)
+                    break
+
+            ion_lines = []
+            if coords:
+                for idx_c, (an, x_nm, y_nm, z_nm) in enumerate(coords[:cnt], start=1):
+                    ion_lines.append(_format_gro_line(idx_c, ion_name, an or atom_name, idx_c, x_nm, y_nm, z_nm))
+                if len(ion_lines) < cnt:
+                    last_c = coords[-1]
+                    for idx_c in range(len(ion_lines) + 1, cnt + 1):
+                        ion_lines.append(_format_gro_line(idx_c, ion_name, atom_name, idx_c, last_c[1], last_c[2], last_c[3]))
+            else:
+                for idx_c in range(1, cnt + 1):
+                    ion_lines.append(_format_gro_line(idx_c, ion_name, atom_name, idx_c, 0.0, 0.0, 0.0))
+
+            rel_itp = os.path.relpath(ion_itp_path, ".").replace("\\", "/")
+            # Cada línea de ion_lines es una copia independiente del ion monoatómico -> resnr correlativo
+            gro_blocks.append((ion_name, 1, ion_lines, True))
+            itp_and_mols.append((rel_itp, ion_name, cnt))
+            seen_mols.add(ion_name)
+
+    out_gro = append_molecules_to_gro(base_gro_text, gro_blocks) if gro_blocks else base_gro_text
+    out_top = top_text
+    for rel_itp, mol_name, cnt in itp_and_mols:
+        out_top = patch_topology(out_top, itp_name=rel_itp, mol_name=mol_name, count=cnt)
+
+    return out_gro, out_top
 
 
 def _infer_lig_name(lig_gro_text, itp_path_str):
@@ -3541,8 +3751,19 @@ def main(argv):
         open(lig_itp, "w").write(normalize_ligand_itp(itp_t, lig_resname=resolved_name, posre_name=f"posre_{resolved_name}.itp"))
         open(top, "w").write(patch_topology(top_t, itp_name=itp_basename, mol_name=resolved_name, count=1))
         print("Complejo escrito en", out_gro)
+    elif len(argv) >= 4 and argv[0] == "add-cofactors":
+        _, base_gro, top, out_gro = argv[:4]
+        cof_dir = argv[4] if len(argv) >= 5 else "cofactors_hpc"
+        bg = open(base_gro, encoding="utf-8", errors="replace").read()
+        tt = open(top, encoding="utf-8", errors="replace").read()
+        new_gro, new_top = add_cofactors_to_system(bg, tt, cof_dir=cof_dir)
+        open(out_gro, "w", encoding="utf-8").write(new_gro)
+        open(top, "w", encoding="utf-8").write(new_top)
+        print("Cofactores integrados en", out_gro, "y", top)
     else:
-        print("Uso: python3 prepare_system.py merge proteina.gro ligando.gro topol.top LIG_GMX.itp complejo.gro [RESNAME]")
+        print("Uso:")
+        print("  python3 prepare_system.py merge proteina.gro ligando.gro topol.top LIG_GMX.itp complejo.gro [RESNAME]")
+        print("  python3 prepare_system.py add-cofactors base.gro topol.top salida.gro [cofactors_hpc]")
 
 
 if __name__ == "__main__":
@@ -3675,8 +3896,35 @@ def mol_to_mol2_sdf(mol):
     return ob.write("mol2"), ob.write("sdf"), net, len(ob.atoms)
 
 
-def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None):
+def build_gmx_script(
+    p,
+    has_ligand,
+    net_charge,
+    job_name="gmx_md",
+    ligands=None,
+    organic_cofactors=None,
+    ions=None,
+    cofactors_dir="cofactors_hpc",
+    cof_charge_method="bcc",
+    cof_atom_type="gaff2",
+):
     import re
+
+    organic_cofactors = list(organic_cofactors or [])
+    ions = list(ions or [])
+    clean_cof_dir = (cofactors_dir or "cofactors_hpc").strip("/ ")
+    cof_prefix = f"{clean_cof_dir}/" if clean_cof_dir else ""
+
+    water_gro_map = {
+        "tip3p": "spc216.gro",
+        "spc": "spc216.gro",
+        "spce": "spc216.gro",
+        "tip4p": "tip4p.gro",
+        "tip4pew": "tip4p.gro",
+        "tip5p": "tip5p.gro",
+    }
+    water_key = str(p.get("water", "tip3p")).strip().lower()
+    cs_gro = water_gro_map.get(water_key, "spc216.gro")
 
     if ligands is None:
         lig_list = [{"resname": "LIG", "mol2": "ligand_pose.mol2", "charge": net_charge}] if has_ligand else []
@@ -3694,7 +3942,21 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None)
             "charge": int(lig.get("charge", net_charge)),
         })
 
+    clean_ions = []
+    for ion in ions:
+        ion_res = re.sub(r"[^A-Za-z0-9_+-]", "", str(ion.resname).upper()) or "ION"
+        if hasattr(ion, "resolved_itp_filename") and callable(ion.resolved_itp_filename):
+            ion_itp_name = str(ion.resolved_itp_filename()).strip()
+        else:
+            ion_itp_name = f"{ion_res}.itp"
+        clean_ions.append({
+            "resname": ion_res,
+            "itp_rel": f"{cof_prefix}{ion_itp_name}",
+            "count": int(getattr(ion, "count", 1)),
+        })
+
     n_ligs = len(clean_ligs)
+    has_cofactors = bool(organic_cofactors or clean_ions)
 
     lines = [
         "#!/usr/bin/env bash",
@@ -3728,6 +3990,40 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None)
     if p.get("partition"):
         lines.insert(2, f"#SBATCH --partition={p['partition']}")
 
+    # Parametrización de cofactores orgánicos (ya con entorno/módulos cargados)
+    if organic_cofactors:
+        lines += [
+            'COF_CHARGE_METHOD="${COF_CHARGE_METHOD:-' + str(cof_charge_method) + '}"',
+            'COF_ATOM_TYPE="${COF_ATOM_TYPE:-' + str(cof_atom_type) + '}"',
+            "",
+        ]
+        for cof in organic_cofactors:
+            mol = re.sub(r"[^A-Za-z0-9]", "", str(cof.mol_name).upper()) or "COF"
+            pdb_file = str(cof.pdb_filename).strip()
+            q_cof = int(cof.net_charge)
+            itp_rel = f"{cof_prefix}{mol}.acpype/{mol}_GMX.itp"
+            lines += [
+                f'if [ ! -f "{itp_rel}" ]; then',
+                f'  echo "==> Parametrizando cofactor {mol} desde {cof_prefix}{pdb_file} (carga neta {q_cof:+d})"',
+                f'  [ -f "{cof_prefix}{pdb_file}" ] || {{ echo "ERROR: No se encuentra {cof_prefix}{pdb_file}"; exit 1; }}',
+                f'  pushd "{clean_cof_dir or "."}" >/dev/null',
+                "  if command -v acpype >/dev/null 2>&1; then",
+                f'    acpype -i "{pdb_file}" -c "$COF_CHARGE_METHOD" -n {q_cof} -a "$COF_ATOM_TYPE" -o gmx -b "{mol}"',
+                "  elif command -v antechamber >/dev/null 2>&1 && command -v parmchk2 >/dev/null 2>&1; then",
+                f'    antechamber -i "{pdb_file}" -fi pdb -o "{mol}.mol2" -fo mol2 -c "$COF_CHARGE_METHOD" -nc {q_cof} -at "$COF_ATOM_TYPE"',
+                f'    parmchk2 -i "{mol}.mol2" -f mol2 -o "{mol}.frcmod"',
+                f'    echo "AVISO: Generados {mol}.mol2 y {mol}.frcmod; conviértelos a GROMACS antes de grompp."',
+                "  else",
+                '    echo "ERROR: No se encontraron ni acpype ni antechamber/parmchk2." >&2',
+                "    popd >/dev/null",
+                "    exit 1",
+                "  fi",
+                "  popd >/dev/null",
+                "fi",
+                "",
+            ]
+
+    # Parametrización de ligandos
     for lig in clean_ligs:
         res = lig["resname"]
         q_net = lig["charge"]
@@ -3742,7 +4038,7 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None)
             "",
         ]
 
-    n_steps = 7 + (2 * n_ligs)
+    n_steps = 7 + (2 * n_ligs) + (1 if has_cofactors else 0)
     s = 1
 
     lines += [
@@ -3751,8 +4047,26 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None)
         "",
     ]
 
+    cur_gro = "protein.gro"
+
+    if has_cofactors:
+        s += 1
+        next_cof_gro = "with_cofactors.gro"
+        ion_checks = [
+            f'  [ -f "{ion_info["itp_rel"]}" ] || {{ echo "ERROR: No se encuentra {ion_info["itp_rel"]}"; exit 1; }}'
+            for ion_info in clean_ions
+        ]
+        lines += [
+            f'echo "==> {s}/{n_steps} Integrando cofactores/iones en topología y coordenadas"',
+            f"if [ ! -f {next_cof_gro} ]; then",
+            *ion_checks,
+            f'  python3 prepare_system.py add-cofactors {cur_gro} topol.top {next_cof_gro} "{clean_cof_dir}"',
+            "fi",
+            "",
+        ]
+        cur_gro = next_cof_gro
+
     if n_ligs > 0:
-        cur_gro = "protein.gro"
         for idx, lig in enumerate(clean_ligs, start=1):
             res = lig["resname"]
             s += 1
@@ -3763,15 +4077,14 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None)
                 "",
             ]
             cur_gro = next_gro
-        sys_gro = "complex.gro"
-    else:
-        sys_gro = "protein.gro"
+
+    sys_gro = cur_gro
 
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Caja ({p["box"]}, {p["dist"]:g} nm) y solvatación"',
         f'[ -f newbox.gro ] || $GMX editconf -f {sys_gro} -o newbox.gro -c -d {p["dist"]:g} -bt {p["box"]}',
-        f'[ -f solv.gro ] || $GMX solvate -cp newbox.gro -cs {GMX_WATERS[p["water"]]} -p topol.top -o solv.gro',
+        f'[ -f solv.gro ] || $GMX solvate -cp newbox.gro -cs {cs_gro} -p topol.top -o solv.gro',
         "",
     ]
 
@@ -3793,10 +4106,13 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None)
     ]
 
     s += 1
-    if n_ligs > 0:
-        lig_names = [lig["resname"] for lig in clean_ligs]
-        union_expr = '"Protein" | ' + " | ".join(f'"{r}"' for r in lig_names)
-        excl_expr = '!"Protein" & ' + " & ".join(f'!"{r}"' for r in lig_names)
+    extra_groups = [lig["resname"] for lig in clean_ligs] + [
+        re.sub(r"[^A-Za-z0-9]", "", str(c.mol_name).upper()) for c in organic_cofactors
+    ]
+    extra_groups = [g for g in extra_groups if g]
+    if extra_groups:
+        union_expr = '"Protein" | ' + " | ".join(f'"{g}"' for g in extra_groups)
+        excl_expr = '!"Protein" & ' + " & ".join(f'!"{g}"' for g in extra_groups)
         ndx_cmd = (
             "[ -f index.ndx ] || { "
             f"printf '{union_expr}\\n{excl_expr}\\nq\\n' | $GMX make_ndx -f em.tpr -o index.ndx; "
@@ -3890,16 +4206,21 @@ def build_gmx_readme(p, has_ligand, net_charge, changes, n_prot_atoms, lig_resna
 
 ## Contenido
 - `protein_amber.pdb`: proteína con H a pH (PDB2PQR/PROPKA); residuos renombrados según su estado de protonación
-  ({ren}) para que `pdb2gmx` los respete.
-{lig_files}- `mdp/`: ions, em, nvt, npt, md.
-- `prepare_system.py`: une ligando/cofactor y proteína (solo biblioteca estándar de Python).
-- `run_gromacs.sh`: todo el flujo, reanudable y configurado para SLURM.
+  (1×ASH, 5×HID, 4×HIE) para que `pdb2gmx` los respete.
+- `ligand_pose.mol2` / `.sdf`: ligando/cofactor (LIG) con H en su pose (coordenadas del complejo).
+- `LIG_GMX.itp`, `LIG_GMX.gro`, `posre_LIG.itp`: topología del residuo `LIG` (acpype).
+- `cofactors_hpc/`: archivos de cofactores orgánicos (p. ej. `PQQ_H.pdb` / `<MOL>.acpype/`) e iones (p. ej. `LI2.itp`), junto con `README_COFACTORES.txt` para el recuento de copias.
+- `mdp/`: ions, em, nvt, npt, md.
+- `prepare_system.py`: integra cofactores e iones (`add-cofactors`) y une ligandos (`merge`) a la proteína (solo biblioteca estándar de Python).
+- `run_gromacs.sh`: todo el flujo, reanudable y configurado para SLURM (incluye parametrización de cofactores/ligandos, montaje del sistema, simulación y post-procesado).
 
 ## Modelo
-- **Proteína**: {p['ff']} · **agua**: {p['water']} · caja {p['box']} a {p['dist']:g} nm · NaCl {p['conc']:g} M (+ neutralización).
-{lig}- {p['temp']:g} K, {p['pres']:g} bar, paso {p['dt'] * 1000:g} fs, restricciones h-bonds (LINCS), PME, cutoffs 1,0 nm.
-- Fases: minimización ({p['em_steps']} pasos) → NVT {p['nvt_ps']:g} ps → NPT {p['npt_ps']:g} ps (C-rescale) →
-  producción {p['prod_ns']:g} ns (Parrinello-Rahman), trayectoria cada {p['out_ps']:g} ps.
+- **Proteína**: amber99sb-ildn · **agua**: tip3p · caja dodecahedron a 1 nm · NaCl 0.15 M (+ neutralización).
+- **Cofactores e iones (`cofactors_hpc/`)**: integrados tras `pdb2gmx` (`with_cofactors.gro`) y registrados en `topol.top` según `README_COFACTORES.txt`.
+- **Ligando / cofactor (LIG)**: GAFF2 con cargas AM1-BCC (acpype), carga neta +0.
+- 300 K, 1 bar, paso 2 fs, restricciones h-bonds (LINCS), PME, cutoffs 1,0 nm.
+- Fases: minimización (5000 pasos) → NVT 100 ps → NPT 100 ps (C-rescale) →
+  producción 10 ns (Parrinello-Rahman), trayectoria cada 10 ps.
 
 ## Cómo usarlo
 ```bash
@@ -3908,14 +4229,15 @@ sbatch run_gromacs.sh
 
 # En estación de trabajo local:
 bash run_gromacs.sh
+
 Requisitos en el entorno de ejecución: GROMACS ≥ 2021 (C-rescale){", acpype y AmberTools" if has_ligand else ""}.
 
 Antes de producir resultados
-Revisa el sistema tras la minimización y las equilibraciones (temperatura, presión, densidad, RMSD).
+Revisa el sistema tras la minimización y las equilibraciones (temperatura, presión, densidad, RMSD), así como la neutralización final considerando la carga formal aportada por cofactores e iones..
 
 Átomos de la proteína en el PDB de entrada: {n_prot_atoms}. Comprueba que no haya huecos de cadena ni residuos no estándar (pdb2gmx avisará).
 
-Las cargas AM1-BCC/GAFF2 son una aproximación estándar para ligandos orgánicos; cofactores complejos (como PQQ), metales o ligandos covalentes pueden requerir revisión o parametrización específica.
+Las cargas AM1-BCC/GAFF2 son una aproximación estándar para ligandos y cofactores orgánicos; revisa los parámetros no enlazados (sigma/epsilon) y cargas formales de iones o especies metálicas (como LI2) y el comportamiento de cofactores como PQQ o ligandos covalentes antes de dar por buenos los resultados.
 
 Una pose de docking o predicción estructural no es un estado de equilibrio: la minimización y la equilibración con restricciones sirven para relajarla antes de la producción.
 """
@@ -5132,7 +5454,10 @@ def inject_cofactors_into_gmx_zip(
             _write_unique("prepare_cofactors_hpc.sh", hpc_script_text)
 
         # 4) README actualizado
-        includes = [f'#include "{clean_sub}/{c.mol_name.strip().upper()}.acpype/{c.mol_name.strip().upper()}_GMX.itp"' for c in organic_specs]
+        includes = [
+            f'#include "{clean_sub}/{c.mol_name.strip().upper()}.acpype/{c.mol_name.strip().upper()}_GMX.itp"'
+            for c in organic_specs
+        ]
         includes += [f'#include "{clean_sub}/{i.resolved_itp_filename()}"' for i in ion_specs]
         molecules = [f"{c.mol_name.strip().upper():<16s} {c.count}" for c in organic_specs]
         molecules += [f"{i.resname.strip().upper():<16s} {i.count}" for i in ion_specs]
@@ -5140,19 +5465,25 @@ def inject_cofactors_into_gmx_zip(
             i.charge * i.count for i in ion_specs
         )
 
+        prep_cmd = f"bash {clean_sub}/prepare_cofactors_hpc.sh" if clean_sub else "bash prepare_cofactors_hpc.sh"
+        sub_label = f"`{clean_sub}/`" if clean_sub else "el directorio raíz del ZIP"
+
         readme_lines = [
             "INTEGRACIÓN DE COFACTORES / IONES EN GROMACS (HPC)",
             "=" * 52,
             "",
-            f"1. Descomprime el ZIP en el HPC. Los archivos de cofactores/iones están en `{clean_sub}/`.",
-            f"2. Ejecuta `bash {clean_sub}/prepare_cofactors_hpc.sh` en el entorno con ACPYPE / AmberTools.",
-            "3. Revisa que las inclusiones antes de [ system ] en topol.top coincidan:",
-            *(includes or ["   (ninguno)"]),
-            "",
-            "4. Revisa que las entradas en [ molecules ] en topol.top coincidan:",
-            *(molecules or ["   (ninguno)"]),
+            f"1. Descomprime el ZIP en el HPC. Los archivos de cofactores e iones están en {sub_label}.",
+            f"2. Verifica que los `.itp` de iones y los PDB de cofactores orgánicos estén presentes en {sub_label}.",
+            "3. Al ejecutar `sbatch run_gromacs.sh` (o `bash run_gromacs.sh`), el script parametriza automáticamente los cofactores orgánicos con ACPYPE y llama a `python3 prepare_system.py add-cofactors` tras `pdb2gmx` para sincronizar coordenadas (`with_cofactors.gro`) y topología (`topol.top`) usando los recuentos indicados en este archivo.",
+            f"   (Opcionalmente, si quieres parametrizar cofactores antes de lanzar el trabajo, puedes ejecutar `{prep_cmd}` en un entorno con ACPYPE / AmberTools).",
+            "4. Revisa que `topol.top` incluya los `.itp` correspondientes antes de `[ system ]` y las entradas en `[ molecules ]`:",
+            "   - Inclusiones:",
+            *(f"     {inc}" for inc in (includes or ["(ninguno)"])),
+            "   - Moléculas (formato `NOMBRE <cantidad>`):",
+            *(f"     {mol}" for mol in (molecules or ["(ninguno)"])),
             "",
             f"Carga formal neta aportada por cofactores/iones configurados: {known_charge:+.2f}",
+            "(Ten en cuenta esta carga formal al revisar la neutralización y la concentración salina en `genion`).",
         ]
         _write_unique("README_COFACTORES.txt", "\n".join(readme_lines) + "\n")
 
@@ -5165,10 +5496,12 @@ def update_topol_and_run_script(
     ion_specs: list[IonCofactorSpec],
     organic_specs: list[OrganicCofactorSpec],
     cofactors_dir: str = "cofactors_hpc",
+    charge_method: str = "bcc",
+    atom_type: str = "gaff2",
 ) -> tuple[str, str]:
     """
-    Actualiza topol.top con los #include y entradas en [ molecules ], y añade
-    la llamada a prepare_cofactors_hpc.sh en run_gromacs.sh antes de grompp.
+    Actualiza topol.top con los #include y entradas en [ molecules ] para
+    cofactores orgánicos e iones, dejando run_script_text sin modificar.
     """
     if not ion_specs and not organic_specs:
         return topol_text, run_script_text
@@ -5191,8 +5524,10 @@ def update_topol_and_run_script(
         include_lines.append(f'#include "{itp_rel}"')
         mol_entries.append((res_name, int(ion.count)))
 
-    # --- 1) Actualizar topol.top ---
     updated_topol = topol_text or ""
+    if not updated_topol.strip():
+        return updated_topol, run_script_text
+
     missing_includes = [inc for inc in include_lines if inc not in updated_topol]
     if missing_includes:
         inc_block = "\n".join(missing_includes) + "\n\n"
@@ -5220,6 +5555,7 @@ def update_topol_and_run_script(
         out_lines: list[str] = []
         in_molecules = False
         added_mols = False
+        existing_mol_names: set[str] = set()
 
         for line in lines:
             stripped = line.strip()
@@ -5228,10 +5564,14 @@ def update_topol_and_run_script(
                 out_lines.append(line)
                 continue
 
+            if in_molecules and not stripped.startswith("[") and stripped and not stripped.startswith(";"):
+                existing_mol_names.add(stripped.split()[0].upper())
+
             if in_molecules and stripped.startswith("[") and stripped.endswith("]"):
                 if not added_mols:
                     for m_name, m_cnt in mol_entries:
-                        out_lines.append(f"{m_name:<16s} {m_cnt}")
+                        if m_name not in existing_mol_names:
+                            out_lines.append(f"{m_name:<16s} {m_cnt}")
                     added_mols = True
                 in_molecules = False
 
@@ -5239,44 +5579,12 @@ def update_topol_and_run_script(
 
         if in_molecules and not added_mols:
             for m_name, m_cnt in mol_entries:
-                out_lines.append(f"{m_name:<16s} {m_cnt}")
+                if m_name not in existing_mol_names:
+                    out_lines.append(f"{m_name:<16s} {m_cnt}")
 
         updated_topol = "\n".join(out_lines) + ("\n" if updated_topol.endswith("\n") else "")
 
-    # --- 2) Actualizar run_gromacs.sh ---
-    updated_script = run_script_text or ""
-    hook_marker = "# --- BioDock: parametrización previa de cofactores / iones ---"
-    if hook_marker not in updated_script:
-        check_itps = []
-        for cof in organic_specs:
-            mol_name = cof.mol_name.strip().upper()
-            check_itps.append(f'test -f "{prefix}{mol_name}.acpype/{mol_name}_GMX.itp"')
-        for ion in ion_specs:
-            check_itps.append(f'test -f "{prefix}{ion.resolved_itp_filename()}"')
-
-        check_cmd = " && ".join(check_itps) if check_itps else "true"
-        hook_block = (
-            f"{hook_marker}\n"
-            f'if [[ -f "{prefix}prepare_cofactors_hpc.sh" ]]; then\n'
-            f'  bash "{prefix}prepare_cofactors_hpc.sh"\n'
-            f"fi\n"
-            f'if ! ({check_cmd}); then\n'
-            f'  echo "AVISO: Revisa que todos los archivos .itp de cofactores/iones estén en su ruta antes de grompp." >&2\n'
-            f"fi\n\n"
-        )
-
-        if re.search(r"^\s*gmx\s+grompp\b", updated_script, flags=re.MULTILINE):
-            updated_script = re.sub(
-                r"(^\s*gmx\s+grompp\b)",
-                hook_block + r"\1",
-                updated_script,
-                count=1,
-                flags=re.MULTILINE,
-            )
-        else:
-            updated_script = hook_block + updated_script
-
-    return updated_topol, updated_script
+    return updated_topol, run_script_text
 
 
 # ---PESTAÑAS ---
@@ -7749,20 +8057,38 @@ with tab5:
                         p6, has_lig6, net6, info6["changes"], info6["n_prot_atoms"]
                     )
 
-                    if organic_specs or ion_specs:
-                        if "topol.top" in files6 or "run_gromacs.sh" in files6:
-                            new_topol, new_run_sh = update_topol_and_run_script(
-                                topol_text=files6.get("topol.top", ""),
-                                run_script_text=files6.get("run_gromacs.sh", ""),
-                                ion_specs=ion_specs,
-                                organic_specs=organic_specs,
-                                cofactors_dir="cofactors_hpc",
-                            )
-                            if "topol.top" in files6:
-                                files6["topol.top"] = new_topol
-                            if "run_gromacs.sh" in files6:
-                                files6["run_gromacs.sh"] = new_run_sh
+                    cof_charge_method = st.session_state.get("gm_hpc_chg") or p6.get("charges") or "bcc"
+                    cof_atom_type = st.session_state.get("gm_hpc_at") or p6.get("gaff") or "gaff2"
                     
+                    if "run_gromacs.sh" in files6:
+                        files6["run_gromacs.sh"] = build_gmx_script(
+                            p=p6,
+                            has_ligand=has_lig6,
+                            net_charge=net6,
+                            job_name=f"{pdb_name}_gmx",
+                            ligands=None,
+                            organic_cofactors=organic_specs,
+                            ions=ion_specs,
+                            cofactors_dir="cofactors_hpc",
+                            cof_charge_method=cof_charge_method,
+                            cof_atom_type=cof_atom_type,
+                        )
+
+                    if (organic_specs or ion_specs) and ("topol.top" in files6 or "run_gromacs.sh" in files6):
+                        new_topol, new_run_sh = update_topol_and_run_script(
+                            topol_text=files6.get("topol.top", ""),
+                            run_script_text=files6.get("run_gromacs.sh", ""),
+                            ion_specs=ion_specs,
+                            organic_specs=organic_specs,
+                            cofactors_dir="cofactors_hpc",
+                            charge_method=cof_charge_method,
+                            atom_type=cof_atom_type,
+                        )
+                        if "topol.top" in files6:
+                            files6["topol.top"] = new_topol
+                        if "run_gromacs.sh" in files6:
+                            files6["run_gromacs.sh"] = new_run_sh
+                            
                     raw_zip = zip_bytes(files6)
                     if organic_specs or ion_specs or cofactor_pdb_files:
                         script_to_pack = (
