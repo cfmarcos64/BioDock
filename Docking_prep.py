@@ -32,6 +32,7 @@ from Bio import PDB
 from Bio.SeqUtils import ProtParam
 from stmol import showmol
 from Bio.PDB import MMCIFParser, PDBIO
+import openbabel as ob
 
 # Librerías opcionales para la preparación de docking
 try:
@@ -238,33 +239,111 @@ def parse_ai_affinity_json(json_text):
     return out
 
 
-def cif_to_clean_pdb_str(cif_text: str) -> str:
+def normalize_resnames_map(
+    raw_names: list[str],
+    reserved_names: set[str] | list[str] | tuple[str, ...] | None = None,
+    explicit_map: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
     """
-    Normaliza nombres de ligando >3 caracteres (ej. LIG1 -> LIG) en mmCIF
-    y convierte a PDB estándar con columnas perfectamente alineadas.
+    Asigna códigos únicos de hasta 3 caracteres sin colisiones para nombres
+    no convencionales (>3 chars) o repetidos.
+    Devuelve: (raw_to_short, short_to_raw)
     """
-    # 1. Normalizar identificadores de ligando de 4+ caracteres (LIG1 -> LIG, UNL1 -> UNL, etc.)
-    #    en las tablas _chem_comp, _pdbx_nonpoly_scheme y _atom_site
-    cif_clean = re.sub(r'\b(LIG|UNL|MOL|INH)\d+\b', r'\1', cif_text)
+    raw_to_short: dict[str, str] = {}
+    short_to_raw: dict[str, str] = {}
+    reserved_set: set[str] = {
+        str(x).strip().upper() for x in (reserved_names or ()) if str(x).strip()
+    }
+    used_short: set[str] = set(reserved_set)
 
-    # 2. Parsear mmCIF con BioPython
+    # 1) Aplicar primero las asignaciones explícitas si se proporcionan
+    if explicit_map:
+        for raw_key, exp_val in explicit_map.items():
+            r = str(raw_key).strip()
+            s = re.sub(r"[^A-Z0-9]", "", str(exp_val or "").strip().upper())[:3]
+            if not r or not s or r in raw_to_short:
+                continue
+            if s not in used_short:
+                raw_to_short[r] = s
+                short_to_raw[s] = r
+                used_short.add(s)
+
+    # 2) Completar el resto de nombres evitando colisiones
+    for raw in raw_names:
+        r = str(raw).strip()
+        if not r or r in raw_to_short:
+            continue
+
+        r_upper = r.upper()
+        if len(r_upper) <= 3 and r_upper not in used_short:
+            short = r_upper
+        else:
+            # Ejemplo: LIG1 -> LG1, LIG2 -> LG2, UNL1 -> UL1
+            base = (r_upper[:2] + r_upper[-1]) if len(r_upper) >= 4 else r_upper[:3]
+            base = re.sub(r"[^A-Z0-9]", "", base)[:3] or "LGX"
+            short = base
+            if short in used_short:
+                # Reemplazar último carácter por dígito 1..9 para evitar colisión
+                prefix = base[:2]
+                for idx in range(1, 10):
+                    cand = f"{prefix}{idx}"
+                    if cand not in used_short:
+                        short = cand
+                        break
+
+        raw_to_short[r] = short
+        short_to_raw[short] = r
+        used_short.add(short)
+
+    return raw_to_short, short_to_raw
+
+
+def cif_to_clean_pdb_str(
+    cif_text: str,
+    overrides: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """
+    Convierte mmCIF a PDB alineado y normaliza nombres >3 chars sin colisiones.
+    Si se pasan overrides (p. ej. {"LIG1": "PQQ", "LIG2": "LA3"} o {"LIG1": "LG1"}),
+    los respeta asegurando <=3 caracteres.
+    """
+    overrides = overrides or {}
     parser = MMCIFParser(QUIET=True)
-    structure = parser.get_structure("model", io.StringIO(cif_clean))
+    structure = parser.get_structure("model", io.StringIO(cif_text))
 
-    # 3. Asegurar que todos los residuos tienen resname <= 3 chars y resseq entero
+    # Detectar nombres de residuos > 3 caracteres en orden de aparición
+    long_names: list[str] = []
     for model in structure:
         for chain in model:
             for residue in chain:
-                resname = residue.resname.strip()
-                if len(resname) > 3:
-                    residue.resname = resname[:3]
+                rn = residue.resname.strip()
+                if len(rn) > 3 and rn not in long_names:
+                    long_names.append(rn)
 
-    # 4. Escribir a string PDB con alineación estricta de columnas
+    raw_to_short, short_to_raw = normalize_resnames_map(long_names)
+
+    # Aplicar overrides explícitos si existen
+    for raw_k, custom_v in overrides.items():
+        clean_v = re.sub(r"[^A-Za-z0-9]", "", custom_v.strip().upper())[:3]
+        if clean_v:
+            raw_to_short[raw_k.strip()] = clean_v
+            short_to_raw[clean_v] = raw_k.strip()
+
+    # Renombrar residuos en la estructura manteniendo cadena y número de residuo
+    for model in structure:
+        for chain in model:
+            for residue in chain:
+                rn = residue.resname.strip()
+                if rn in raw_to_short:
+                    residue.resname = raw_to_short[rn]
+                elif len(rn) > 3:
+                    residue.resname = rn[:3]
+
     out_io = io.StringIO()
     pdb_io = PDBIO()
     pdb_io.set_structure(structure)
     pdb_io.save(out_io)
-    return out_io.getvalue()
+    return out_io.getvalue(), raw_to_short, short_to_raw
 
 
 def detect_is_plddt(raw_text: str, pdb_text: str = "") -> bool:
@@ -1085,6 +1164,89 @@ def pdb_coords(pdb_str):
     return pts
 
 
+def _clean_extra_hydrogens_pdb(pdb_text: str) -> str:
+    """Elimina H añadidos con choque (<0.90 Å) o sobre carbonos que ya tienen 4 enlaces."""
+    atoms = {}       # serial -> dict(line, elem, x, y, z)
+    conect = {}      # serial -> list of connected serials (con duplicados = orden de enlace)
+    other_lines = []
+
+    for line in pdb_text.splitlines():
+        rec = line[:6].strip()
+        if rec in ("ATOM", "HETATM") and len(line) >= 54:
+            try:
+                serial = int(line[6:11])
+                x = float(line[30:38])
+                y = float(line[38:46])
+                z = float(line[46:54])
+                elem = line[76:78].strip().upper() if len(line) >= 78 else line[12:16].strip()[0].upper()
+                atoms[serial] = {"line": line, "elem": elem, "x": x, "y": y, "z": z}
+            except ValueError:
+                other_lines.append(line)
+        elif rec == "CONECT":
+            parts = line[6:].split()
+            if parts:
+                try:
+                    src = int(parts[0])
+                    dsts = [int(p) for p in parts[1:]]
+                    conect.setdefault(src, []).extend(dsts)
+                except ValueError:
+                    other_lines.append(line)
+        else:
+            if rec not in ("MASTER", "END"):
+                other_lines.append(line)
+
+    # Calcular grado/enlaces actuales por átomo desde CONECT
+    degree = {s: len(dsts) for s, dsts in conect.items()}
+
+    remove_serials = set()
+    for s, info_a in atoms.items():
+        if info_a["elem"] != "H":
+            continue
+
+        # 1) Comprobar distancia a cualquier átomo pesado
+        too_close = False
+        for o_s, info_o in atoms.items():
+            if o_s == s or info_o["elem"] == "H":
+                continue
+            dist = math.dist((info_a["x"], info_a["y"], info_a["z"]),
+                             (info_o["x"], info_o["y"], info_o["z"]))
+            if dist < 0.90:
+                too_close = True
+                break
+
+        # 2) Comprobar si está conectado a un carbono que ya tiene >= 4 enlaces
+        over_bonded_c = False
+        for src, dsts in conect.items():
+            if s in dsts and src in atoms and atoms[src]["elem"] == "C":
+                if degree.get(src, 0) > 4:
+                    over_bonded_c = True
+                    break
+
+        if too_close or over_bonded_c:
+            remove_serials.add(s)
+            for src, dsts in conect.items():
+                if s in dsts:
+                    degree[src] = max(0, degree.get(src, 0) - 1)
+
+    if not remove_serials:
+        return pdb_text
+
+    out_lines = list(other_lines)
+    for s, info_a in atoms.items():
+        if s not in remove_serials:
+            out_lines.append(info_a["line"])
+
+    for src in sorted(conect.keys()):
+        if src in remove_serials:
+            continue
+        kept_dsts = [d for d in conect[src] if d not in remove_serials]
+        if kept_dsts:
+            out_lines.append(f"CONECT{src:5d}" + "".join(f"{d:5d}" for d in kept_dsts))
+
+    out_lines.append("END")
+    return "\n".join(out_lines) + "\n"
+
+
 def _finalize_ligand(obmol, name, ph, info):
     """Cargas Gasteiger (con alerta y respaldo MMFF94 para Se/B/metales) + SDF / PDB / PDBQT."""
     charge_method = "Gasteiger"
@@ -1110,8 +1272,10 @@ def _finalize_ligand(obmol, name, ph, info):
     obmol.title = name
     net_charge = sum(a.formalcharge for a in obmol.atoms)
 
+    
     sdf = obmol.write("sdf")
     pdb_h = obmol.write("pdb")
+    pdb_h = _clean_extra_hydrogens_pdb(pdb_h)
 
     pdbqt, engine = None, "Open Babel"
     if HAS_MEEKO and HAS_RDKIT:
@@ -1144,24 +1308,37 @@ def prepare_ligand(lig_pdb, smiles, ph, name):
     """Ligando cristalográfico -> órdenes de enlace (plantilla SMILES) -> H a pH -> SDF/PDBQT."""
     info = []
     obmol = None
-    if HAS_RDKIT and smiles.strip():
+    clean_smiles = "".join((smiles or "").split())
+
+    if HAS_RDKIT and clean_smiles:
         try:
             raw = Chem.MolFromPDBBlock(lig_pdb, sanitize=False, removeHs=False)
-            tpl = Chem.MolFromSmiles(smiles.strip())
+            if raw is None:
+                raise ValueError("No se pudo leer el bloque PDB del ligando con RDKit.")
+    
+            tpl = Chem.MolFromSmiles(clean_smiles)
+            if tpl is None:
+                raise ValueError("SMILES no compatible con RDKit; se usa Open Babel.")
+    
             fixed = AllChem.AssignBondOrdersFromTemplate(tpl, raw)
             Chem.SanitizeMol(fixed)
             obmol = pybel.readstring("mol", Chem.MolToMolBlock(fixed))
             info.append("✅ Órdenes de enlace asignados con la plantilla SMILES.")
         except Exception as e:
-            info.append(f"⚠️ No se pudo aplicar la plantilla SMILES ({str(e)[:120]}). "
-                        "Se usa la percepción de enlaces de Open Babel.")
+            info.append(
+                f"ℹ️ Plantilla SMILES no aplicada ({str(e)[:120]}). "
+                "Se han inferido enlaces con Open Babel y revisado valencias."
+            )
+
     if obmol is None:
         obmol = pybel.readstring("pdb", lig_pdb)
-        info.append("⚠️ Enlaces y órdenes inferidos por geometría: revisa el resultado "
-                    "(un SMILES correcto da un resultado mucho más fiable).")
+        info.append(
+            "⚠️ Enlaces y órdenes inferidos por geometría: revisa el resultado "
+            "(un SMILES correcto da un resultado mucho más fiable)."
+        )
 
     obmol.OBMol.DeleteHydrogens()
-    obmol.OBMol.AddHydrogens(False, True, float(ph))   # todos los H, estados de ionización a este pH
+    obmol.OBMol.AddHydrogens(False, True, float(ph))  # todos los H, estados de ionización a este pH
     return _finalize_ligand(obmol, name, ph, info)
 
 
@@ -1282,19 +1459,36 @@ def zip_files(files):
     return buf.getvalue()
 
 
-def _charge_cofactors_to_pdbqt(hetatm_pdb_block: str, ph: float = 7.4) -> tuple[str, list[str]]:
+def _charge_cofactors_to_pdbqt(
+    hetatm_pdb_block: str,
+    ph: float = 7.4,
+    explicit_map: dict[str, str] | None = None,
+    reserved_names: set[str] | None = None,
+) -> tuple[str, list[str]]:
     """Convierte bloques HETATM de cofactores a líneas PDBQT rígidas sin fallar por cargas Gasteiger."""
     warnings = []
     if not hetatm_pdb_block.strip():
         return "", warnings
 
-    # Normalizar nombres de residuo de 4 letras (ej. LIG1 -> LG1) para cumplir estándar PDB
+    # 1. Recolectar nombres de residuo presentes en el bloque HETATM y normalizar sin colisiones
+    raw_resnames = []
+    for line in hetatm_pdb_block.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 20:
+            raw_resnames.append(line[17:20].strip())
+
+    raw_to_short, _ = normalize_resnames_map(
+        raw_resnames,
+        reserved_names=reserved_names,
+        explicit_map=explicit_map,
+    )
+
+    # 2. Aplicar nombres normalizados (<=3 chars) alineados en columnas 18-20
     clean_lines = []
     for line in hetatm_pdb_block.splitlines():
-        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 21:
-            resname = line[17:21].strip()
-            if len(resname) > 3:
-                line = line[:17] + f"{resname[:2]}{resname[-1]:<1}" + " " + line[21:]
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 20:
+            r_up = line[17:20].strip().upper()
+            short_res = raw_to_short.get(r_up, r_up[:3] if len(r_up) > 3 else r_up)
+            line = line[:17] + f"{short_res:<3}" + line[20:]
         clean_lines.append(line)
     pdb_clean = "\n".join(clean_lines) + "\n"
 
@@ -1322,25 +1516,6 @@ def _charge_cofactors_to_pdbqt(hetatm_pdb_block: str, ph: float = 7.4) -> tuple[
 
     # Extraer solo líneas ATOM/HETATM válidas
     atom_lines = [l for l in pdbqt_cof.splitlines() if l.startswith(("ATOM  ", "HETATM"))]
-    
-    # Mapear metales no soportados por Vina (ej. lantánidos) a 'CA' (radio iónico ~1.03 Å, idéntico a La3+)
-    UNSUPPORTED_METALS = {"LA", "CE", "PR", "ND", "PM", "SM", "EU", "GD", "TB", "DY", "HO", "ER", "TM", "YB", "LU", "Y", "SC", "SR", "BA"}
-    mapped_metals = set()
-    atom_lines = []
-    for l in pdbqt_cof.splitlines():
-        if l.startswith(("ATOM  ", "HETATM")):
-            atype = l[77:79].strip().upper()
-            if atype in UNSUPPORTED_METALS:
-                mapped_metals.add(atype)
-                l = l[:77] + "Ca"
-            atom_lines.append(l)
-
-    if mapped_metals:
-        warnings.append(
-            f"ℹ️ Metal(es) {', '.join(sorted(mapped_metals))} mapeado(s) a tipo de átomo 'Ca' en PDBQT "
-            "(mismo radio iónico y parámetros de coordinación compatibles con AutoDock Vina)."
-        )
-    
     return "\n".join(atom_lines) + ("\n" if atom_lines else ""), warnings
 
 
@@ -1875,8 +2050,8 @@ def svg_img_html(svg, max_width="100%"):
 def ensure_smiles(pdb_name, lig_label, resname):
     """SMILES del ligando cristalográfico (RCSB), guardado en sesión; sin red queda vacío."""
     k = f"smiles_{pdb_name}_{lig_label}"
-    if k not in st.session_state:
-        st.session_state[k] = fetch_ligand_smiles(resname)
+    if k not in st.session_state or st.session_state[k] is None:
+        st.session_state[k] = fetch_ligand_smiles(resname) or ""
     return st.session_state[k]
 
 
@@ -3276,23 +3451,33 @@ def parse_gro(text):
     return lines[0], lines[2:2 + n], lines[2 + n]
 
 
+def _safe_last_resnum(atom_lines):
+    if not atom_lines:
+        return 0
+    m = re.search(r"\d+", atom_lines[-1][:5])
+    return int(m.group()) if m else 0
+
+
 def merge_gro(protein_gro, ligand_gro, lig_resname="LIG"):
     '''Une las coordenadas del ligando a las de la proteína (caja de la proteína) y renumera los átomos.'''
     t1, a1, box1 = parse_gro(protein_gro)
     _t2, a2, _box2 = parse_gro(ligand_gro)
-    last_res = int(a1[-1][:5]) if a1 else 0
+    lig_res = (lig_resname or (a2[0][5:10].strip() if a2 else "") or "LIG")[:5]
+    last_res = _safe_last_resnum(a1)
     out, serial = [], 0
     for l in a1:
         serial += 1
         out.append(l[:15] + f"{serial % 100000:5d}" + l[20:])
     for l in a2:
         serial += 1
-        out.append(f"{(last_res + 1) % 100000:5d}{lig_resname:<5s}{l[10:15]}{serial % 100000:5d}{l[20:]}")
+        out.append(f"{(last_res + 1) % 100000:5d}{lig_res:<5s}{l[10:15]}{serial % 100000:5d}{l[20:]}")
     return f"{t1}\n{len(out):5d}\n" + "\n".join(out) + f"\n{box1}\n"
 
 
-def normalize_ligand_itp(itp_text, lig_resname="LIG", posre_name="posre_LIG.itp"):
-    '''Residuo del ligando -> LIG y restricciones de posición bajo -DPOSRES (idempotente).'''
+def normalize_ligand_itp(itp_text, lig_resname="LIG", posre_name=None):
+    '''Normaliza el residuo del ligando y añade restricciones de posición bajo -DPOSRES (idempotente).'''
+    res_clean = re.sub(r"[^A-Za-z0-9]", "", (lig_resname or "LIG").upper())[:3] or "LIG"
+    posre_file = posre_name or f"posre_{res_clean}.itp"
     out, in_atoms = [], False
     for l in itp_text.splitlines():
         s = l.strip()
@@ -3301,16 +3486,18 @@ def normalize_ligand_itp(itp_text, lig_resname="LIG", posre_name="posre_LIG.itp"
         elif in_atoms and s and not s.startswith(";"):
             p = l.split()
             if len(p) >= 8 and p[0].isdigit():
-                l = re.sub(r"^(\s*\d+\s+\S+\s+\d+\s+)(\S+)", lambda m: m.group(1) + lig_resname, l, count=1)
+                l = re.sub(r"^(\s*\d+\s+\S+\s+\d+\s+)(\S+)", lambda m: m.group(1) + res_clean, l, count=1)
         out.append(l)
     text = "\n".join(out)
-    if f'#include "{posre_name}"' not in text:
-        text += ("\n\n; Restricciones de posición del ligando (átomos pesados)\n#ifdef POSRES\n"
-                 f'#include "{posre_name}"\n#endif\n')
+    if f'#include "{posre_file}"' not in text:
+        text += (
+            f"\n\n; Restricciones de posición de {res_clean} (átomos pesados)\n#ifdef POSRES\n"
+            f'#include "{posre_file}"\n#endif\n'
+        )
     return text if text.endswith("\n") else text + "\n"
 
 
-def patch_topology(top_text, itp_name="LIG_GMX.itp", mol_name="LIG"):
+def patch_topology(top_text, itp_name="LIG_GMX.itp", mol_name="LIG", count=1):
     '''Incluye el itp del ligando tras el campo de fuerzas y añade el ligando a [ molecules ] (idempotente).'''
     text = top_text
     if f'#include "{itp_name}"' not in text:
@@ -3318,27 +3505,44 @@ def patch_topology(top_text, itp_name="LIG_GMX.itp", mol_name="LIG"):
         for l in text.splitlines():
             out.append(l)
             if not inserted and "forcefield.itp" in l and l.strip().startswith("#include"):
-                out += ["", "; Topología del ligando (GAFF/GAFF2, generada con acpype)", f'#include "{itp_name}"']
+                out += ["", f"; Topología de {mol_name} (GAFF/GAFF2, generada con acpype)", f'#include "{itp_name}"']
                 inserted = True
         if not inserted:
             raise ValueError("No se encontró el #include del campo de fuerzas en topol.top")
         text = "\n".join(out) + "\n"
-    if not re.search(rf"^\s*{mol_name}\s+1\s*$", text, flags=re.M):
-        text = text.rstrip("\n") + f"\n{mol_name:<18s}1\n"
+    if not re.search(rf"^\s*{re.escape(mol_name)}\s+\d+\s*$", text, flags=re.M):
+        text = text.rstrip("\n") + f"\n{mol_name:<18s}{int(count)}\n"
     return text
+
+
+def _infer_lig_name(lig_gro_text, itp_path_str):
+    _, a2, _ = parse_gro(lig_gro_text)
+    if a2:
+        rn = a2[0][5:10].strip()
+        if rn:
+            return re.sub(r"[^A-Za-z0-9]", "", rn.upper())[:3] or "LIG"
+    base = itp_path_str.rsplit("/", 1)[-1]
+    if base.endswith("_GMX.itp"):
+        cand = base[:-8]
+        if cand:
+            return re.sub(r"[^A-Za-z0-9]", "", cand.upper())[:3] or "LIG"
+    return "LIG"
 
 
 def main(argv):
     if len(argv) >= 6 and argv[0] == "merge":
         _, pro_gro, lig_gro, top, lig_itp, out_gro = argv[:6]
+        lig_name = argv[6] if len(argv) >= 7 else None
         pg, lg = open(pro_gro).read(), open(lig_gro).read()
         top_t, itp_t = open(top).read(), open(lig_itp).read()
-        open(out_gro, "w").write(merge_gro(pg, lg))
-        open(lig_itp, "w").write(normalize_ligand_itp(itp_t))
-        open(top, "w").write(patch_topology(top_t))
+        resolved_name = re.sub(r"[^A-Za-z0-9]", "", (lig_name or _infer_lig_name(lg, lig_itp)).upper())[:3] or "LIG"
+        itp_basename = lig_itp.rsplit("/", 1)[-1]
+        open(out_gro, "w").write(merge_gro(pg, lg, lig_resname=resolved_name))
+        open(lig_itp, "w").write(normalize_ligand_itp(itp_t, lig_resname=resolved_name, posre_name=f"posre_{resolved_name}.itp"))
+        open(top, "w").write(patch_topology(top_t, itp_name=itp_basename, mol_name=resolved_name, count=1))
         print("Complejo escrito en", out_gro)
     else:
-        print("Uso: python3 prepare_system.py merge proteina.gro ligando.gro topol.top LIG_GMX.itp complejo.gro")
+        print("Uso: python3 prepare_system.py merge proteina.gro ligando.gro topol.top LIG_GMX.itp complejo.gro [RESNAME]")
 
 
 if __name__ == "__main__":
@@ -3356,9 +3560,21 @@ GMX_AMBER_FFS = ["amber99sb-ildn", "amber99sb", "amber03", "amber99", "amber96",
 GMX_WATERS = {"tip3p": "spc216.gro", "spce": "spc216.gro", "tip4p": "tip4p.gro", "tip4pew": "tip4p.gro"}
 
 
-def mdp_files(temp=300.0, pres=1.0, dt=0.002, em_steps=5000, nvt_ps=100.0, npt_ps=100.0, prod_ns=10.0,
-              out_ps=10.0, grp="Protein_LIG", rc=1.0):
+def mdp_files(
+    temp=300.0,
+    pres=1.0,
+    dt=0.002,
+    em_steps=5000,
+    nvt_ps=100.0,
+    npt_ps=100.0,
+    prod_ns=10.0,
+    out_ps=10.0,
+    grp="Protein_LIG",
+    rc=1.0,
+    tc_grp=None,
+):
     """Parámetros .mdp de todas las fases (dt en ps; tiempos en ps/ns)."""
+    resolved_tc_grp = tc_grp or grp or "Protein"
     common = f"""; Interacciones no enlazantes (PME + Verlet)
 cutoff-scheme            = Verlet
 nstlist                  = 20
@@ -3380,7 +3596,7 @@ lincs_order              = 4
 """
     tc = f"""; Termostato
 tcoupl                   = V-rescale
-tc-grps                  = Protein_LIG Water_and_ions
+tc-grps                  = {resolved_tc_grp} Water_and_ions
 tau_t                    = 0.1     0.1
 ref_t                    = {temp:g}   {temp:g}
 """
@@ -3403,7 +3619,7 @@ nsteps                   = {int(em_steps)}
 nstenergy                = 500
 nstlog                   = 500
 {common}""",
-        "nvt.mdp": f"""; Equilibración NVT con restricciones de posición (proteína + ligando)
+        "nvt.mdp": f"""; Equilibración NVT con restricciones de posición (soluto + ligandos si aplican)
 define                   = -DPOSRES
 integrator               = md
 dt                       = {dt:g}
@@ -3459,12 +3675,32 @@ def mol_to_mol2_sdf(mol):
     return ob.write("mol2"), ob.write("sdf"), net, len(ob.atoms)
 
 
-def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
+def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md", ligands=None):
+    import re
+
+    if ligands is None:
+        lig_list = [{"resname": "LIG", "mol2": "ligand_pose.mol2", "charge": net_charge}] if has_ligand else []
+    else:
+        lig_list = [lig for lig in ligands if lig.get("resname")]
+        if lig_list and not has_ligand:
+            has_ligand = True
+
+    clean_ligs = []
+    for lig in lig_list:
+        res = re.sub(r"[^A-Za-z0-9]", "", str(lig["resname"]).upper())[:3] or "LIG"
+        clean_ligs.append({
+            "resname": res,
+            "mol2": lig.get("mol2") or f"{res.lower()}_pose.mol2",
+            "charge": int(lig.get("charge", net_charge)),
+        })
+
+    n_ligs = len(clean_ligs)
+
     lines = [
         "#!/usr/bin/env bash",
         f"#SBATCH --job-name={job_name}",
-        "#SBATCH --output=gmx_%j.out",
-        "#SBATCH --error=gmx_%j.err",
+        f"#SBATCH --output={job_name}_%j.out",
+        f"#SBATCH --error={job_name}_%j.err",
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=1",
         "#SBATCH --cpus-per-task=8",
@@ -3475,10 +3711,10 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
         "#   En SLURM:  sbatch run_gromacs.sh",
         "#   En local:  bash run_gromacs.sh",
         "",
-        "if [ -n \"${SLURM_JOB_ID:-}\" ]; then",
+        'if [ -n "${SLURM_JOB_ID:-}" ]; then',
         "  module load anaconda/anaconda3-26",
         "  module load cuda/cuda-12.2",
-        "  eval \"$(conda shell.bash hook)\"",
+        '  eval "$(conda shell.bash hook)"',
         "  conda activate md_env",
         "fi",
         "",
@@ -3488,35 +3724,49 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
         "export GMX_MAXBACKUP=-1",
         "",
     ]
+
     if p.get("partition"):
-      lines.insert(2, f"#SBATCH --partition={p['partition']}")
-    if has_ligand:
+        lines.insert(2, f"#SBATCH --partition={p['partition']}")
+
+    for lig in clean_ligs:
+        res = lig["resname"]
+        q_net = lig["charge"]
+        mol2_file = lig["mol2"]
         lines += [
-            "if [ ! -f LIG_GMX.itp ]; then",
-            f'  echo "==> 0/8 Parametrizando el ligando ({p["gaff"]}, cargas {p["charges"]}, carga neta {net_charge:+d})"',
+            f"if [ ! -f {res}_GMX.itp ]; then",
+            f'  echo "==> Parametrizando ligando {res} ({p["gaff"]}, cargas {p["charges"]}, carga neta {q_net:+d})"',
             '  command -v acpype >/dev/null || { echo "Falta acpype/AmberTools: conda install -c conda-forge ambertools && pip install acpype"; exit 1; }',
-            f'  acpype -i ligand_pose.mol2 -b LIG -n {net_charge} -a {p["gaff"]} -c {p["charges"]}',
-            "  cp LIG.acpype/LIG_GMX.itp LIG.acpype/LIG_GMX.gro LIG.acpype/posre_LIG.itp .",
+            f'  acpype -i {mol2_file} -b {res} -n {q_net} -a {p["gaff"]} -c {p["charges"]}',
+            f"  cp {res}.acpype/{res}_GMX.itp {res}.acpype/{res}_GMX.gro {res}.acpype/posre_{res}.itp .",
             "fi",
             "",
         ]
-    n_steps = 8 if has_ligand else 7
-    s = 1 if has_ligand else 0
+
+    n_steps = 7 + (2 * n_ligs)
+    s = 1
+
     lines += [
         f'echo "==> {s}/{n_steps} Topología de la proteína ({p["ff"]} + {p["water"]})"',
         f'[ -f protein.gro ] || $GMX pdb2gmx -f protein_amber.pdb -o protein.gro -p topol.top -i posre.itp -ff {p["ff"]} -water {p["water"]} -ignh',
         "",
     ]
-    if has_ligand:
-        s += 1
-        lines += [
-            f'echo "==> {s}/{n_steps} Complejo proteína + ligando"',
-            "[ -f complex.gro ] || python3 prepare_system.py merge protein.gro LIG_GMX.gro topol.top LIG_GMX.itp complex.gro",
-            "",
-        ]
+
+    if n_ligs > 0:
+        cur_gro = "protein.gro"
+        for idx, lig in enumerate(clean_ligs, start=1):
+            res = lig["resname"]
+            s += 1
+            next_gro = "complex.gro" if idx == n_ligs else f"step_lig_{idx}.gro"
+            lines += [
+                f'echo "==> {s}/{n_steps} Añadiendo ligando {res} ({idx}/{n_ligs})"',
+                f"[ -f {next_gro} ] || python3 prepare_system.py merge {cur_gro} {res}_GMX.gro topol.top {res}_GMX.itp {next_gro} {res}",
+                "",
+            ]
+            cur_gro = next_gro
         sys_gro = "complex.gro"
     else:
         sys_gro = "protein.gro"
+
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Caja ({p["box"]}, {p["dist"]:g} nm) y solvatación"',
@@ -3524,6 +3774,7 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
         f'[ -f solv.gro ] || $GMX solvate -cp newbox.gro -cs {GMX_WATERS[p["water"]]} -p topol.top -o solv.gro',
         "",
     ]
+
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Iones: neutralización + {p["conc"]:g} M NaCl"',
@@ -3533,32 +3784,37 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
         "fi",
         "",
     ]
+
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Minimización de energía"',
         "[ -f em.gro ] || { $GMX grompp -f mdp/em.mdp -c solv_ions.gro -p topol.top -o em.tpr -maxwarn 2; $GMX mdrun -v -deffnm em $MDRUN_OPTS; }",
         "",
     ]
+
     s += 1
-    if has_ligand:
+    if n_ligs > 0:
+        lig_names = [lig["resname"] for lig in clean_ligs]
+        union_expr = '"Protein" | ' + " | ".join(f'"{r}"' for r in lig_names)
+        excl_expr = '!"Protein" & ' + " & ".join(f'!"{r}"' for r in lig_names)
         ndx_cmd = (
-            '[ -f index.ndx ] || { '
-            'printf \'"Protein" | "LIG"\\n!"Protein" & !"LIG"\\nq\\n\' | $GMX make_ndx -f em.tpr -o index.ndx && '
-            'sed -i \'s/\\[ !Protein_!LIG \\]/[ Solvent_Ions ]/g\' index.ndx; '
-            '}'
+            "[ -f index.ndx ] || { "
+            f"printf '{union_expr}\\n{excl_expr}\\nq\\n' | $GMX make_ndx -f em.tpr -o index.ndx; "
+            "}"
         )
     else:
         ndx_cmd = (
-            '[ -f index.ndx ] || { '
-            'printf \'!"Protein"\\nq\\n\' | $GMX make_ndx -f em.tpr -o index.ndx && '
-            'sed -i \'s/\\[ !Protein \\]/[ Solvent_Ions ]/g\' index.ndx; '
-            '}'
+            "[ -f index.ndx ] || { "
+            "printf '!\"Protein\"\\nq\\n' | $GMX make_ndx -f em.tpr -o index.ndx; "
+            "}"
         )
+
     lines += [
         f'echo "==> {s}/{n_steps} Grupos de índice"',
         ndx_cmd,
         "",
     ]
+
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Equilibración NVT y NPT (con restricciones de posición)"',
@@ -3566,17 +3822,11 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
         "[ -f npt.gro ] || { $GMX grompp -f mdp/npt.mdp -c nvt.gro -r nvt.gro -t nvt.cpt -p topol.top -n index.ndx -o npt.tpr -maxwarn 2; $GMX mdrun -v -deffnm npt $MDRUN_OPTS; }",
         "",
     ]
+
     s += 1
     lines += [
         f'echo "==> {s}/{n_steps} Producción ({p["prod_ns"]:g} ns)"',
-        "if [ ! -f md.gro ]; then",
-        "  if [ -f md.cpt ]; then",
-        "    $GMX mdrun -v -deffnm md -cpi md.cpt $MDRUN_OPTS",
-        "  else",
-        "    $GMX grompp -f mdp/md.mdp -c npt.gro -t npt.cpt -p topol.top -n index.ndx -o md.tpr -maxwarn 2",
-        "    $GMX mdrun -v -deffnm md $MDRUN_OPTS",
-        "  fi",
-        "fi",
+        "[ -f md.gro ] || { $GMX grompp -f mdp/md.mdp -c npt.gro -t npt.cpt -p topol.top -n index.ndx -o md.tpr -maxwarn 2; $GMX mdrun -v -deffnm md $MDRUN_OPTS; }",
         "",
         "# Post-procesado automático para análisis en BioDock Studio (Pestaña 7) y PyMOL",
         'echo "==> Post-procesando trayectoria (PBC, archivos ligeros PyMOL, RMSD, RMSF, Radio de Giro)"',
@@ -3590,36 +3840,59 @@ def build_gmx_script(p, has_ligand, net_charge, job_name="gmx_md"):
         '  [ -f rmsf.xvg ] || printf "C-alpha\\n" | $GMX rmsf -s md.tpr -f md_noPBC.xtc -o rmsf.xvg -res',
         '  [ -f gyrate.xvg ] || printf "Protein\\n" | $GMX gyrate -s md.tpr -f md_noPBC.xtc -o gyrate.xvg',
     ]
-    if has_ligand:
+
+    for lig in clean_ligs:
+        res = lig["resname"]
+        suffix = "" if (n_ligs == 1 and res == "LIG") else f"_{res.lower()}"
+        rmsd_out = f"rmsd_ligand{suffix}.xvg"
+        hbond_out = f"hbond{suffix}.xvg"
         lines += [
-            '  [ -f rmsd_ligand.xvg ] || printf "Backbone\\nLIG\\n" | $GMX rms -s md.tpr -f md_noPBC.xtc -o rmsd_ligand.xvg -tu ns',
-            '  if [ ! -f hbond.xvg ]; then',
+            f'  [ -f {rmsd_out} ] || printf "Backbone\\n{res}\\n" | $GMX rms -s md.tpr -f md_noPBC.xtc -o {rmsd_out} -tu ns',
+            f'  if [ ! -f {hbond_out} ]; then',
             '    if $GMX help hbond-legacy >/dev/null 2>&1; then',
-            '      printf "Protein\\nLIG\\n" | $GMX hbond-legacy -s md.tpr -f md_noPBC.xtc -num hbond.xvg',
+            f'      printf "Protein\\n{res}\\n" | $GMX hbond-legacy -s md.tpr -f md_noPBC.xtc -num {hbond_out}',
             '    else',
-            '      printf "Protein\\nLIG\\n" | $GMX hbond -s md.tpr -f md_noPBC.xtc -num hbond.xvg',
+            f'      printf "Protein\\n{res}\\n" | $GMX hbond -s md.tpr -f md_noPBC.xtc -num {hbond_out}',
             '    fi',
             '  fi',
         ]
+
     lines += [
         "fi",
         'echo "Hecho. PyMOL: md_dry.pdb + md_dry.xtc  ·  Análisis: *.xvg  ·  Energías: md.edr"',
         "",
     ]
+
     return "\n".join(lines)
 
 
-def build_gmx_readme(p, has_ligand, net_charge, changes, n_prot_atoms):
-    lig = (f"- **Ligando**: {p['gaff'].upper()} con cargas {'AM1-BCC' if p['charges'] == 'bcc' else 'Gasteiger'} "
-           f"(acpype), carga neta {net_charge:+d}.\n" if has_ligand else "- Sistema sin ligando (apo).\n")
+def build_gmx_readme(p, has_ligand, net_charge, changes, n_prot_atoms, lig_resname="LIG"):
+    res = "".join(ch for ch in (lig_resname or "LIG").upper() if ch.isalnum())[:3] or "LIG"
+    itp_file = f"{res}_GMX.itp"
+    gro_file = f"{res}_GMX.gro"
+    posre_file = f"posre_{res}.itp"
+
+    lig = (
+        f"- **Ligando / cofactor ({res})**: {p['gaff'].upper()} con cargas "
+        f"{'AM1-BCC' if p['charges'] == 'bcc' else 'Gasteiger'} (acpype), carga neta {net_charge:+d}.\n"
+        if has_ligand
+        else "- Sistema sin ligando (apo).\n"
+    )
+    lig_files = (
+        f"- `ligand_pose.mol2` / `.sdf`: ligando/cofactor ({res}) con H en su pose (coordenadas del complejo).\n"
+        f"- `{itp_file}`, `{gro_file}`, `{posre_file}`: topología del residuo `{res}` (acpype).\n"
+        if has_ligand
+        else ""
+    )
     ren = ", ".join(f"{v}×{k}" for k, v in sorted(changes.items())) or "ninguno"
+
     return f"""# Entrada para GROMACS — generada por BioDock Studio
 
 ## Contenido
 - `protein_amber.pdb`: proteína con H a pH (PDB2PQR/PROPKA); residuos renombrados según su estado de protonación
   ({ren}) para que `pdb2gmx` los respete.
-{"- `ligand_pose.mol2` / `.sdf`: ligando con H en su pose (coordenadas del complejo)." + chr(10) if has_ligand else ""}- `mdp/`: ions, em, nvt, npt, md.
-- `prepare_system.py`: une ligando y proteína (solo biblioteca estándar de Python).
+{lig_files}- `mdp/`: ions, em, nvt, npt, md.
+- `prepare_system.py`: une ligando/cofactor y proteína (solo biblioteca estándar de Python).
 - `run_gromacs.sh`: todo el flujo, reanudable y configurado para SLURM.
 
 ## Modelo
@@ -3635,40 +3908,38 @@ sbatch run_gromacs.sh
 
 # En estación de trabajo local:
 bash run_gromacs.sh
-
 Requisitos en el entorno de ejecución: GROMACS ≥ 2021 (C-rescale){", acpype y AmberTools" if has_ligand else ""}.
 
 Antes de producir resultados
 Revisa el sistema tras la minimización y las equilibraciones (temperatura, presión, densidad, RMSD).
 
-Átomos de la proteína en el PDB de entrada: {n_prot_atoms}. Comprueba que no haya huecos de cadena ni residuos
-no estándar (pdb2gmx avisará).
+Átomos de la proteína en el PDB de entrada: {n_prot_atoms}. Comprueba que no haya huecos de cadena ni residuos no estándar (pdb2gmx avisará).
 
-Las cargas AM1-BCC/GAFF2 son una aproximación estándar para ligandos orgánicos; metales, cofactores o ligandos
-covalentes necesitan una parametrización específica.
+Las cargas AM1-BCC/GAFF2 son una aproximación estándar para ligandos orgánicos; cofactores complejos (como PQQ), metales o ligandos covalentes pueden requerir revisión o parametrización específica.
 
-Una pose de docking no es un estado de equilibrio: la minimización y la equilibración con restricciones sirven
-para relajarla antes de la producción.
+Una pose de docking o predicción estructural no es un estado de equilibrio: la minimización y la equilibración con restricciones sirven para relajarla antes de la producción.
 """
 
 
-def build_gmx_package(p, protein_pdb, ligand=None, lig_files=None, job_name="gmx_md"):
+def build_gmx_package(p, protein_pdb, ligand=None, lig_files=None, job_name="gmx_md", ligands=None):
     """Devuelve ({ruta: contenido}, resumen). ligand = (mol2, sdf, carga_neta) o None; lig_files = salida de acpype."""
     prot_lines = [l for l in protein_pdb.splitlines() if l.startswith(("ATOM", "HETATM", "TER"))]
     prot_txt, changes = amberize_pdb("\n".join(prot_lines) + "\nEND\n")
     n_atoms = sum(1 for l in prot_lines if l.startswith(("ATOM", "HETATM")))
-    has_lig = ligand is not None
-    net = ligand[2] if has_lig else 0
+    has_lig = (ligand is not None) or bool(ligands)
+    net = ligand[2] if ligand is not None else 0
     grp = "Protein_LIG" if has_lig else "Protein"
     files = {"protein_amber.pdb": prot_txt, "prepare_system.py": _GMX_HELPERS.strip() + "\n"}
-    for name, txt in mdp_files(p["temp"], p["pres"], p["dt"], p["em_steps"], p["nvt_ps"], p["npt_ps"],
-                               p["prod_ns"], p["out_ps"], grp).items():
+    for name, txt in mdp_files(
+        p["temp"], p["pres"], p["dt"], p["em_steps"], p["nvt_ps"], p["npt_ps"],
+        p["prod_ns"], p["out_ps"], grp, tc_grp=grp
+    ).items():
         files[f"mdp/{name}"] = txt
-    if has_lig:
+    if ligand is not None:
         files["ligand_pose.mol2"], files["ligand_pose.sdf"] = ligand[0], ligand[1]
-        if lig_files:
-            files.update(lig_files)
-    files["run_gromacs.sh"] = build_gmx_script(p, has_lig, net, job_name=job_name)
+    if lig_files:
+        files.update(lig_files)
+    files["run_gromacs.sh"] = build_gmx_script(p, has_lig, net, job_name=job_name, ligands=ligands)
     return files, {"changes": changes, "n_prot_atoms": n_atoms, "has_ligand": has_lig, "net": net}
 
 
@@ -4601,6 +4872,413 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
 ])
 
 
+CONVENTIONAL_LIGANDS = ["PQQ", "FAD", "FMN", "NAD", "NAP", "HEM", "ATP", "ADP", "GTP", "PLP"]
+
+def render_unconventional_ligand_dialog(
+    detected_raw_resnames: list[str],
+    default_map: dict[str, str],
+    key_prefix: str = "unconv_lig",
+) -> dict[str, str]:
+    """
+    Muestra alerta para residuos >3 caracteres (ej. LIG1) y permite elegir
+    un ligando convencional o introducir uno propio de hasta 3 letras.
+    Devuelve explicit_map actualizado.
+    """
+    overrides = dict(st.session_state.get(f"{key_prefix}_overrides", {}))
+    changes_log = []
+
+    for raw_name in detected_raw_resnames:
+        r_up = raw_name.strip().upper()
+        suggested = default_map.get(r_up, r_up[:3])
+        current_val = overrides.get(r_up, suggested)
+
+        st.warning(
+            f"⚠️ **Ligando no convencional detectado:** `{r_up}` "
+            f"(nombre normalizado por defecto: `{suggested}`)."
+        )
+
+        c_sel, c_txt = st.columns([1.4, 1])
+        options = ["Por defecto (normalizado)"] + CONVENTIONAL_LIGANDS + ["Escribir otro..."]
+        default_idx = options.index(current_val) if current_val in CONVENTIONAL_LIGANDS else 0
+
+        with c_sel:
+            choice = st.selectbox(
+                f"Asignar nombre convencional a `{r_up}`:",
+                options,
+                index=default_idx,
+                key=f"{key_prefix}_sel_{r_up}",
+            )
+
+        chosen_code = suggested
+        if choice == "Escribir otro...":
+            with c_txt:
+                typed = st.text_input(
+                    "Código (máx. 3 letras):",
+                    value=current_val if current_val not in CONVENTIONAL_LIGANDS else "",
+                    max_chars=3,
+                    key=f"{key_prefix}_txt_{r_up}",
+                    help="El estándar PDB admite como máximo 3 caracteres en el nombre del residuo.",
+                ).strip().upper()
+            if len(raw_name.strip()) > 0 and choice == "Escribir otro...":
+                st.caption("ℹ️ Introduce un código de **1 a 3 caracteres** (ej. `PQQ`).")
+            clean_typed = "".join(ch for ch in typed if ch.isalnum())[:3]
+            if typed and clean_typed != typed:
+                st.caption("⚠️ Se han eliminado caracteres no alfanuméricos o excedentes (>3).")
+            chosen_code = clean_typed if clean_typed else suggested
+        elif choice != "Por defecto (normalizado)":
+            chosen_code = choice
+
+        overrides[r_up] = chosen_code
+        if chosen_code != suggested:
+            changes_log.append(f"`{r_up}` → `{chosen_code}` (sugerido `{suggested}`)")
+        else:
+            changes_log.append(f"`{r_up}` → `{chosen_code}` (por defecto)")
+
+    st.session_state[f"{key_prefix}_overrides"] = overrides
+    if changes_log:
+        st.info("📝 **Mapeo activo de ligandos:** " + " | ".join(changes_log))
+
+    return overrides
+
+
+from dataclasses import dataclass
+
+
+@dataclass
+class OrganicCofactorSpec:
+    mol_name: str          # Ej.: "PQQ", "FAD", "HEM", "LG1"
+    pdb_filename: str      # Ej.: "PQQ_H.pdb"
+    net_charge: int = 0    # Carga formal neta al pH de trabajo
+    count: int = 1         # Número de copias en el sistema
+
+
+@dataclass
+class IonCofactorSpec:
+    resname: str           # Ej.: "LI2", "ZN2", "MG2"
+    atom_name: str         # Ej.: "LA", "ZN", "MG"
+    atomic_number: int     # Ej.: 57, 30, 12
+    mass: float            # Masa atómica (u)
+    charge: float          # Carga formal (p. ej. 3.0, 2.0)
+    sigma_nm: float        # Parámetro LJ sigma (nm)
+    epsilon_kj_mol: float  # Parámetro LJ epsilon (kJ/mol)
+    count: int = 1         # Número de iones en el sistema
+    atomtype: str | None = None
+    itp_filename: str | None = None
+
+    def resolved_atomtype(self) -> str:
+        if self.atomtype:
+            return self.atomtype.strip()
+        return f"{self.resname.strip().lower()}_ion"
+
+    def resolved_itp_filename(self) -> str:
+        if self.itp_filename:
+            return self.itp_filename.strip()
+        return f"{self.resname.strip().upper()}.itp"
+
+
+def build_ion_itp(ion: IonCofactorSpec) -> str:
+    """Genera un archivo .itp genérico para cualquier ion monoatómico no tabulado."""
+    res = ion.resname.strip().upper()[:4]
+    at_name = ion.atom_name.strip()[:4]
+    at_type = ion.resolved_atomtype()
+
+    return (
+        f"; Topología genérica generada por BioDock para el ion {res} (carga {ion.charge:+.1f})\n"
+        f"; Verifica los parámetros no enlazados (sigma/epsilon) según el campo de fuerza y modelo de ion\n\n"
+        f"[ atomtypes ]\n"
+        f"; name      at.num   mass      charge ptype  sigma      epsilon\n"
+        f"{at_type:<10s} {ion.atomic_number:6d} {ion.mass:10.4f} {ion.charge:8.3f}   A"
+        f"     {ion.sigma_nm:10.6f} {ion.epsilon_kj_mol:10.6f}\n\n"
+        f"[ moleculetype ]\n"
+        f"; Name            nrexcl\n"
+        f"{res:<16s} 1\n\n"
+        f"[ atoms ]\n"
+        f";   nr  type        resnr residue  atom   cgnr     charge       mass\n"
+        f"     1  {at_type:<10s}     1  {res:<6s} {at_name:<5s}     1"
+        f" {ion.charge:10.4f} {ion.mass:10.4f}\n"
+    )
+
+
+def build_hpc_cofactors_script(
+    organic_cofactors: list[OrganicCofactorSpec],
+    ions: list[IonCofactorSpec] | None = None,
+    charge_method: str = "bcc",
+    atom_type: str = "gaff2",
+    hpc_setup_cmd: str = "# Carga aquí tus módulos o entorno conda de GROMACS / ACPYPE / AmberTools",
+    cofactors_dir: str = "cofactors_hpc",
+) -> str:
+    """Genera un script shell genérico para parametrizar múltiples cofactores/ligandos en el superordenador."""
+    ions = ions or []
+    clean_dir = cofactors_dir.strip("/ ")
+
+    cofactor_blocks = []
+    for cof in organic_cofactors:
+        mol = cof.mol_name.strip().upper()
+        pdb_file = cof.pdb_filename
+        block = f"""
+echo "--- Procesando cofactor/ligando: {mol} (archivo: {pdb_file}, carga: {cof.net_charge}) ---"
+if [[ ! -f "{pdb_file}" ]]; then
+  echo "ERROR: No se encuentra {pdb_file} en el directorio actual ($PWD)." >&2
+  exit 1
+fi
+
+if command -v acpype >/dev/null 2>&1; then
+  acpype -i "{pdb_file}" -c "$CHARGE_METHOD" -n {cof.net_charge} -a "$ATOM_TYPE" -o gmx -b "{mol}"
+  echo "Generado {mol}.acpype/ para {mol}."
+elif command -v antechamber >/dev/null 2>&1 && command -v parmchk2 >/dev/null 2>&1; then
+  antechamber -i "{pdb_file}" -fi pdb -o "{mol}.mol2" -fo mol2 -c "$CHARGE_METHOD" -nc {cof.net_charge} -at "$ATOM_TYPE"
+  parmchk2 -i "{mol}.mol2" -f mol2 -o "{mol}.frcmod"
+  echo "Generados {mol}.mol2 y {mol}.frcmod; conviértelos a GROMACS con ACPYPE o ParmEd."
+else
+  echo "ERROR: No se encontraron ni 'acpype' ni 'antechamber'/'parmchk2'." >&2
+  exit 1
+fi
+"""
+        cofactor_blocks.append(block.strip())
+
+    prefix = f"{clean_dir}/" if clean_dir else ""
+    includes_lines = [
+        f'#include "{prefix}{c.mol_name.strip().upper()}.acpype/{c.mol_name.strip().upper()}_GMX.itp"'
+        for c in organic_cofactors
+    ]
+    includes_lines.extend([f'#include "{prefix}{i.resolved_itp_filename()}"' for i in ions])
+
+    molecules_lines = [f"{c.mol_name.strip().upper():<16s} {c.count}" for c in organic_cofactors]
+    molecules_lines.extend([f"{i.resname.strip().upper():<16s} {i.count}" for i in ions])
+
+    body_cofactors = "\n\n".join(cofactor_blocks) if cofactor_blocks else 'echo "No hay cofactores orgánicos en la lista."'
+    includes_str = "\n".join(includes_lines) if includes_lines else "; Sin inclusiones adicionales"
+    molecules_str = "\n".join(molecules_lines) if molecules_lines else "; Sin moléculas adicionales"
+
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# Script genérico generado por BioDock para cofactores/iones en el superordenador
+# ==============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+{hpc_setup_cmd}
+
+CHARGE_METHOD="{charge_method}"
+ATOM_TYPE="{atom_type}"
+
+{body_cofactors}
+
+cat <<'EOF'
+
+------------------------------------------------------------------------------
+Resumen para integrar en tu topol.top de GROMACS (desde la raíz del proyecto):
+
+1. Añade las inclusiones antes de la sección [ system ]:
+{includes_str}
+
+2. Añade los recuentos en la sección [ molecules ]:
+{molecules_str}
+
+3. Verifica la carga neta total del sistema antes de neutralizar/solvatar.
+------------------------------------------------------------------------------
+EOF
+"""
+
+
+def inject_cofactors_into_gmx_zip(
+    base_zip_bytes: bytes,
+    ion_specs: list[IonCofactorSpec],
+    organic_specs: list[OrganicCofactorSpec],
+    hpc_script_text: str | None = None,
+    cofactor_pdb_files: dict[str, str | bytes] | None = None,
+    subdir: str = "cofactors_hpc",
+) -> bytes:
+    """
+    Añade los .itp de iones, los .pdb de cofactores (si se proporcionan),
+    el script HPC (prepare_cofactors_hpc.sh) y el README al ZIP de GROMACS.
+    """
+    cofactor_pdb_files = cofactor_pdb_files or {}
+    if not ion_specs and not organic_specs and not cofactor_pdb_files:
+        return base_zip_bytes
+
+    clean_sub = subdir.strip("/ ")
+    existing_names = set()
+    out_buf = io.BytesIO()
+
+    with zipfile.ZipFile(io.BytesIO(base_zip_bytes), "r") as zin, zipfile.ZipFile(
+        out_buf, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for item in zin.infolist():
+            existing_names.add(item.filename)
+            zout.writestr(item, zin.read(item.filename))
+
+        def _write_unique(rel_path: str, content: str | bytes) -> None:
+            target = f"{clean_sub}/{rel_path}" if clean_sub else rel_path
+            if target not in existing_names:
+                zout.writestr(target, content)
+                existing_names.add(target)
+
+        # 1) .itp directos para iones monoatómicos
+        for ion in ion_specs:
+            _write_unique(ion.resolved_itp_filename(), build_ion_itp(ion))
+
+        # 2) .pdb de cofactores/iones si están disponibles
+        for pdb_name_file, pdb_content in cofactor_pdb_files.items():
+            if pdb_content:
+                clean_pdb_name = pdb_name_file.split("/")[-1]
+                _write_unique(clean_pdb_name, pdb_content)
+
+        # 3) Script para el superordenador
+        if hpc_script_text and (organic_specs or ion_specs):
+            _write_unique("prepare_cofactors_hpc.sh", hpc_script_text)
+
+        # 4) README actualizado
+        includes = [f'#include "{clean_sub}/{c.mol_name.strip().upper()}.acpype/{c.mol_name.strip().upper()}_GMX.itp"' for c in organic_specs]
+        includes += [f'#include "{clean_sub}/{i.resolved_itp_filename()}"' for i in ion_specs]
+        molecules = [f"{c.mol_name.strip().upper():<16s} {c.count}" for c in organic_specs]
+        molecules += [f"{i.resname.strip().upper():<16s} {i.count}" for i in ion_specs]
+        known_charge = sum(c.net_charge * c.count for c in organic_specs) + sum(
+            i.charge * i.count for i in ion_specs
+        )
+
+        readme_lines = [
+            "INTEGRACIÓN DE COFACTORES / IONES EN GROMACS (HPC)",
+            "=" * 52,
+            "",
+            f"1. Descomprime el ZIP en el HPC. Los archivos de cofactores/iones están en `{clean_sub}/`.",
+            f"2. Ejecuta `bash {clean_sub}/prepare_cofactors_hpc.sh` en el entorno con ACPYPE / AmberTools.",
+            "3. Revisa que las inclusiones antes de [ system ] en topol.top coincidan:",
+            *(includes or ["   (ninguno)"]),
+            "",
+            "4. Revisa que las entradas en [ molecules ] en topol.top coincidan:",
+            *(molecules or ["   (ninguno)"]),
+            "",
+            f"Carga formal neta aportada por cofactores/iones configurados: {known_charge:+.2f}",
+        ]
+        _write_unique("README_COFACTORES.txt", "\n".join(readme_lines) + "\n")
+
+    return out_buf.getvalue()
+
+
+def update_topol_and_run_script(
+    topol_text: str,
+    run_script_text: str,
+    ion_specs: list[IonCofactorSpec],
+    organic_specs: list[OrganicCofactorSpec],
+    cofactors_dir: str = "cofactors_hpc",
+) -> tuple[str, str]:
+    """
+    Actualiza topol.top con los #include y entradas en [ molecules ], y añade
+    la llamada a prepare_cofactors_hpc.sh en run_gromacs.sh antes de grompp.
+    """
+    if not ion_specs and not organic_specs:
+        return topol_text, run_script_text
+
+    clean_dir = cofactors_dir.strip("/ ")
+    prefix = f"{clean_dir}/" if clean_dir else ""
+
+    include_lines: list[str] = []
+    mol_entries: list[tuple[str, int]] = []
+
+    for cof in organic_specs:
+        mol_name = cof.mol_name.strip().upper()
+        itp_rel = f"{prefix}{mol_name}.acpype/{mol_name}_GMX.itp"
+        include_lines.append(f'#include "{itp_rel}"')
+        mol_entries.append((mol_name, int(cof.count)))
+
+    for ion in ion_specs:
+        res_name = ion.resname.strip().upper()
+        itp_rel = f"{prefix}{ion.resolved_itp_filename()}"
+        include_lines.append(f'#include "{itp_rel}"')
+        mol_entries.append((res_name, int(ion.count)))
+
+    # --- 1) Actualizar topol.top ---
+    updated_topol = topol_text or ""
+    missing_includes = [inc for inc in include_lines if inc not in updated_topol]
+    if missing_includes:
+        inc_block = "\n".join(missing_includes) + "\n\n"
+        if re.search(r"^\s*\[\s*system\s*\]", updated_topol, flags=re.MULTILINE):
+            updated_topol = re.sub(
+                r"(^\s*\[\s*system\s*\])",
+                inc_block + r"\1",
+                updated_topol,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        elif re.search(r"^\s*\[\s*molecules\s*\]", updated_topol, flags=re.MULTILINE):
+            updated_topol = re.sub(
+                r"(^\s*\[\s*molecules\s*\])",
+                inc_block + r"\1",
+                updated_topol,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        else:
+            updated_topol = updated_topol.rstrip() + "\n\n" + inc_block
+
+    if mol_entries and re.search(r"^\s*\[\s*molecules\s*\]", updated_topol, flags=re.MULTILINE):
+        lines = updated_topol.splitlines()
+        out_lines: list[str] = []
+        in_molecules = False
+        added_mols = False
+
+        for line in lines:
+            stripped = line.strip()
+            if re.match(r"^\[\s*molecules\s*\]$", stripped):
+                in_molecules = True
+                out_lines.append(line)
+                continue
+
+            if in_molecules and stripped.startswith("[") and stripped.endswith("]"):
+                if not added_mols:
+                    for m_name, m_cnt in mol_entries:
+                        out_lines.append(f"{m_name:<16s} {m_cnt}")
+                    added_mols = True
+                in_molecules = False
+
+            out_lines.append(line)
+
+        if in_molecules and not added_mols:
+            for m_name, m_cnt in mol_entries:
+                out_lines.append(f"{m_name:<16s} {m_cnt}")
+
+        updated_topol = "\n".join(out_lines) + ("\n" if updated_topol.endswith("\n") else "")
+
+    # --- 2) Actualizar run_gromacs.sh ---
+    updated_script = run_script_text or ""
+    hook_marker = "# --- BioDock: parametrización previa de cofactores / iones ---"
+    if hook_marker not in updated_script:
+        check_itps = []
+        for cof in organic_specs:
+            mol_name = cof.mol_name.strip().upper()
+            check_itps.append(f'test -f "{prefix}{mol_name}.acpype/{mol_name}_GMX.itp"')
+        for ion in ion_specs:
+            check_itps.append(f'test -f "{prefix}{ion.resolved_itp_filename()}"')
+
+        check_cmd = " && ".join(check_itps) if check_itps else "true"
+        hook_block = (
+            f"{hook_marker}\n"
+            f'if [[ -f "{prefix}prepare_cofactors_hpc.sh" ]]; then\n'
+            f'  bash "{prefix}prepare_cofactors_hpc.sh"\n'
+            f"fi\n"
+            f'if ! ({check_cmd}); then\n'
+            f'  echo "AVISO: Revisa que todos los archivos .itp de cofactores/iones estén en su ruta antes de grompp." >&2\n'
+            f"fi\n\n"
+        )
+
+        if re.search(r"^\s*gmx\s+grompp\b", updated_script, flags=re.MULTILINE):
+            updated_script = re.sub(
+                r"(^\s*gmx\s+grompp\b)",
+                hook_block + r"\1",
+                updated_script,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        else:
+            updated_script = hook_block + updated_script
+
+    return updated_topol, updated_script
+
+
 # ---PESTAÑAS ---
 
 with tab1:
@@ -4665,32 +5343,74 @@ with tab1:
                 if uploaded_file is not None:
                     file_bytes = uploaded_file.getvalue()
                     file_hash = hashlib.md5(file_bytes).hexdigest()
+                    ext = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else "pdb"
+                    base_local = safe_name(uploaded_file.name.rsplit(".", 1)[0], "proteina")
+                    raw_original_text = file_bytes.decode("utf-8", errors="ignore")
+
+                    def _apply_cif_overrides_if_needed(cif_text: str, f_hash: str):
+                        parser = MMCIFParser(QUIET=True)
+                        struct_tmp = parser.get_structure("tmp_ligs", io.StringIO(cif_text))
+                        all_raw = []
+                        detected_unconv = []
+                        for m in struct_tmp:
+                            for ch in m:
+                                for res in ch:
+                                    rn = res.resname.strip().upper()
+                                    if rn:
+                                        all_raw.append(rn)
+                                        if len(rn) > 3 and rn not in detected_unconv:
+                                            detected_unconv.append(rn)
+
+                        if detected_unconv:
+                            default_map, _ = normalize_resnames_map(all_raw)
+                            overrides = render_unconventional_ligand_dialog(
+                                detected_unconv,
+                                default_map=default_map,
+                                key_prefix=f"unconv_lig_{f_hash[:8]}",
+                            )
+                            if overrides != st.session_state.get("unconv_lig_applied"):
+                                conv_res = cif_to_clean_pdb_str(cif_text, overrides=overrides)
+                                updated_pdb = conv_res[0] if isinstance(conv_res, tuple) else conv_res
+                                if "ATOM  " in updated_pdb or "HETATM" in updated_pdb:
+                                    st.session_state["raw_pdb"] = updated_pdb
+                                    st.session_state["unconv_lig_applied"] = dict(overrides)
+                                    st.session_state["is_plddt"] = detect_is_plddt(updated_pdb, updated_pdb)
+                                    st.session_state.pop("rec_prep", None)
+                                    st.session_state.pop("lig_prep", None)
+                                    st.rerun()
+
+                    # 1. Carga inicial solo cuando es un archivo nuevo o distinto
                     if st.session_state.get("last_uploaded_hash") != file_hash:
-                        ext = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else "pdb"
-                        base_local = safe_name(uploaded_file.name.rsplit(".", 1)[0], "proteina")
                         try:
-                            raw_original_text = file_bytes.decode("utf-8", errors="ignore")
                             if ext in ("cif", "mmcif"):
-                                # Reutiliza el saneador mmCIF -> PDB (normaliza LIG1 -> LIG y escala B-factor/pLDDT)
                                 text_data, _ = load_ai_structure_and_plddt(uploaded_file.name, file_bytes)
                                 title_local = f"{base_local} (mmCIF / Boltz-2)"
+                                is_ai_scale = detect_is_plddt(text_data, text_data)
                             else:
                                 text_data = raw_original_text
                                 title_local = extract_molecule_name(text_data, default_code=base_local)
+                                is_ai_scale = detect_is_plddt(text_data, text_data)
 
                             if "ATOM  " in text_data or "HETATM" in text_data:
                                 st.session_state["raw_pdb"] = text_data
                                 st.session_state["pdb_name"] = base_local
-                                st.session_state["is_plddt"] = detect_is_plddt(raw_original_text, text_data)
+                                st.session_state["is_plddt"] = is_ai_scale
                                 st.session_state["molecule_title"] = title_local
                                 st.session_state["last_uploaded_hash"] = file_hash
+                                st.session_state.pop("unconv_lig_overrides", None)
+                                st.session_state.pop("unconv_lig_applied", None)
                                 st.session_state.pop("rec_prep", None)
                                 st.session_state.pop("lig_prep", None)
+                                st.session_state.pop("separated_ligands", None)
                                 st.rerun()
                             else:
                                 st.error("El archivo subido no contiene registros ATOM/HETATM válidos.")
                         except Exception as e:
                             st.error(f"No se pudo procesar el archivo estructural: {e}")
+
+                    # 2. Detección de nombres no convencionales (>3 chars) para archivos .cif / .mmcif
+                    if ext in ("cif", "mmcif") and st.session_state.get("last_uploaded_hash") == file_hash:
+                        _apply_cif_overrides_if_needed(raw_original_text, file_hash)
                 else:
                     st.caption("Formatos soportados: `.pdb`, `.ent`, `.cif` o `.mmcif` (RCSB, Boltz-2, AlphaFold 3, modelos homólogos).")
 
@@ -5272,7 +5992,7 @@ echo "¡Completado!"
                         st.error(f"No se pudo auditar el modelo IA: {e}")
 
     if not has_pdb:
-        st.info("👆 Carga primero una estructura en la sección superior (código RCSB o archivo `.pdb`) para usar el visor 3D y limpiar la proteína.")
+        st.info("👆 Carga primero una estructura en la sección superior (código RCSB o archivo `.pdb` / `.cif`) para usar el visor 3D y limpiar la proteína.")
     else:
         col_vis, col_panel = st.columns([1.5, 1])
 
@@ -5293,10 +6013,14 @@ echo "¡Completado!"
                 common_cofts = {"NAP", "NAD", "NDP", "FAD", "PQQ", "HEM", "CA", "ZN", "MG", "MN", "FE", "K", "NA", "CL", "PO4", "SO4"}
                 default_retained = [h for h in all_hets if h in common_cofts]
 
-                st.info("💡 **Consejo:** Marca abajo únicamente los cofactores (ej. NAP) e iones (ej. CA) que quieras mantener fijos en la proteína. **Deja desmarcado el ligando que vayas a extraer para hacer docking**.")
+                st.info(
+                    "💡 **Consejo:** Marca abajo únicamente los cofactores (ej. NAP) e iones (ej. CA) que quieras "
+                    "mantener fijos en la proteína. Los residuos no proteicos que **dejes desmarcados** se podrán "
+                    "extraer y usar por separado como **ligando cristalográfico** en la preparación del docking."
+                )
 
                 selected_heterogens = st.multiselect(
-                    "Residuos no proteicos encontrados en el PDB (selecciona cuáles conservar en el receptor):",
+                    "Residuos no proteicos encontrados (selecciona cuáles conservar en el receptor):",
                     options=all_hets,
                     default=default_retained,
                     key=f"auto_hets_{pdb_name}",
@@ -5311,47 +6035,119 @@ echo "¡Completado!"
 
                 manual_list = [c.strip().upper() for c in manual_hets_input.split(",") if c.strip()]
                 retained_tuple = tuple(sorted(list(set(selected_heterogens + manual_list))))
+                
+                st.session_state["retained_cofactors"] = list(retained_tuple)
 
             if not selected_chains:
-                st.warning("Selecciona al menos una cadena.")
-                st.stop()
+                st.warning("Selecciona al menos una cadena para mostrar el resumen y el visor 3D.")
+                st.session_state["separated_ligands"] = []
+                st.session_state["retained_cofactor_pdbs"] = {}
+            else:
+                result = process_pdb_structure(raw_pdb, tuple(selected_chains), remove_water, remove_ions, retained_tuple)
+                lig_options = sorted({f"{n} {num}:{ch}" for n, num, ch in result["ligands"]})
 
-            result = process_pdb_structure(raw_pdb, tuple(selected_chains), remove_water, remove_ions, retained_tuple)
-            lig_options = sorted({f"{n} {num}:{ch}" for n, num, ch in result["ligands"]})
+                # Construir lista estructurada de residuos no conservados para usar como "ligando cristalográfico"
+                separated_ligs = []
+                for n, num, ch in sorted(set(result["ligands"]), key=lambda x: (x[2], x[1], x[0])):
+                    single_pdb = extract_single_ligand(raw_pdb, n, int(num), ch)
+                    if single_pdb.strip():
+                        separated_ligs.append({
+                            "label": f"{n} {num}:{ch}",
+                            "resname": n,
+                            "resnum": int(num),
+                            "chain": ch,
+                            "pdb_str": single_pdb,
+                            "source_structure": pdb_name,
+                        })
+                st.session_state["separated_ligands"] = separated_ligs
 
-            total_res = sum(len(v) for v in result["chains"].values())
-            unique_ligands = {f"{n} {num}:{ch}" for n, num, ch in result["ligands"]}
+                # Extraer PDBs de los cofactores/residuos retenidos para la pestaña 5 (GROMACS / HPC)
+                retained_set = set(retained_tuple or ())
+                retained_cofactor_pdbs: dict[str, str] = {}
 
-            with st.container(border=True):
-                st.markdown("**Resumen Activo:**")
-                st.write(f"• **Cadenas activas:** `{', '.join(result['chains'].keys()) or 'Ninguna'}`")
-                st.write(f"• **Residuos de aminoácido:** `{total_res}`")
-                st.write(f"• **Aguas:** `{result['water']}` detectadas → "
-                         f"{'eliminadas' if remove_water else 'conservadas'}")
-                st.write(f"• **Iones:** `{result['ions']}` detectados → "
-                         f"{'eliminados' if remove_ions else 'conservados'}")
-                st.write(f"• **Ligandos orgánicos:** `{len(unique_ligands)}` "
-                         f"{('(' + ', '.join(sorted(unique_ligands)) + ')') if unique_ligands else ''}")
-                st.caption(f"Estructura secundaria: {result['ss_source']}")
+                if retained_set and raw_pdb:
+                    parser = PDB.PDBParser(QUIET=True)
+                    struct_ret = parser.get_structure("ret_cof", io.StringIO(raw_pdb))
+                    first_model = next(iter(struct_ret))
+                    writer_ret = PDB.PDBIO()
 
-            st.markdown("#### 💾 Exportación para Docking")
-            st.download_button(
-                label="📥 Descargar Proteína Limpia (.pdb)",
-                data=result["cleaned"].encode('utf-8'),
-                file_name=f"{pdb_name}_clean.pdb",
-                mime="text/plain",
-                type="primary",
-                width='stretch',
-            )
-            if result["ligand"].strip():
+                    instances_by_resname: dict[str, list[tuple[str, int, str, str]]] = {}
+                    for ch in first_model:
+                        if ch.id not in set(selected_chains):
+                            continue
+                        for res in ch:
+                            rn = res.get_resname().strip()
+                            if rn in retained_set:
+                                resnum = res.get_id()[1]
+                                icode = res.get_id()[2].strip()
+
+                                class SingleRetSelect(PDB.Select):
+                                    def accept_model(self, m):
+                                        return m.id == first_model.id
+
+                                    def accept_chain(self, c):
+                                        return c.id == ch.id
+
+                                    def accept_residue(self, r):
+                                        return r.id == res.get_id()
+
+                                buf_ret = io.StringIO()
+                                writer_ret.set_structure(struct_ret)
+                                writer_ret.save(buf_ret, SingleRetSelect())
+                                pdb_block = buf_ret.getvalue().strip()
+                                if pdb_block:
+                                    instances_by_resname.setdefault(rn, []).append(
+                                        (ch.id, resnum, icode, pdb_block + "\nEND\n")
+                                    )
+
+                    for rn, inst_list in instances_by_resname.items():
+                        if len(inst_list) == 1:
+                            retained_cofactor_pdbs[rn] = inst_list[0][3]
+                        else:
+                            for ch_id, rnum, ic, blk in inst_list:
+                                tag = f"{rn}_{ch_id}_{rnum}{ic}".strip("_")
+                                retained_cofactor_pdbs[tag] = blk
+                            retained_cofactor_pdbs[rn] = "\n".join(x[3].rstrip() for x in inst_list) + "\n"
+
+                st.session_state["retained_cofactor_pdbs"] = retained_cofactor_pdbs
+                
+
+                total_res = sum(len(v) for v in result["chains"].values())
+                unique_ligands = {f"{n} {num}:{ch}" for n, num, ch in result["ligands"]}
+
+                with st.container(border=True):
+                    st.markdown("**Resumen Activo:**")
+                    st.write(f"• **Cadenas activas:** `{', '.join(result['chains'].keys()) or 'Ninguna'}`")
+                    st.write(f"• **Residuos de aminoácido:** `{total_res}`")
+                    st.write(f"• **Aguas:** `{result['water']}` detectadas → "
+                             f"{'eliminadas' if remove_water else 'conservadas'}")
+                    st.write(f"• **Iones:** `{result['ions']}` detectados → "
+                             f"{'eliminados' if remove_ions else 'conservados'}")
+                    st.write(f"• **No proteicos separados (candidatos a ligando):** `{len(unique_ligands)}` "
+                             f"{('(' + ', '.join(sorted(unique_ligands)) + ')') if unique_ligands else ''}")
+                    st.caption(f"Estructura secundaria: {result['ss_source']}")
+
+                st.markdown("#### 💾 Exportación y Paso a Docking")
                 st.download_button(
-                    label="📥 Descargar Ligando Extraído (.pdb)",
-                    data=result["ligand"].encode('utf-8'),
-                    file_name=f"{pdb_name}_ligand.pdb",
+                    label="📥 Descargar Proteína Limpia (.pdb)",
+                    data=result["cleaned"].encode('utf-8'),
+                    file_name=f"{pdb_name}_clean.pdb",
                     mime="text/plain",
+                    type="primary",
                     width='stretch',
                 )
-                st.caption("Para docking usa la pestaña 🧪: ahí obtienes SDF/PDBQT con H y cargas.")
+                if result["ligand"].strip():
+                    st.download_button(
+                        label="📥 Descargar Residuos No Conservados (.pdb)",
+                        data=result["ligand"].encode('utf-8'),
+                        file_name=f"{pdb_name}_ligands_separated.pdb",
+                        mime="text/plain",
+                        width='stretch',
+                    )
+                    st.info(
+                        f"🔗 **{len(separated_ligs)} entidad(es) no conservada(s)** disponible(s) en memoria "
+                        "para seleccionar como **ligando cristalográfico** en la pestaña de preparación del docking."
+                    )
 
         with col_vis:
             st.markdown("### 👁️ Visor 3D Interactivo")
@@ -5669,15 +6465,49 @@ with tab3:
             # ---------------- LIGANDO ----------------
             with col_lig:
                 st.markdown("#### 💊 Ligando → SDF / PDBQT")
-                sources = (["Ligando cristalográfico del PDB"] if lig_options else []) + \
+
+                separated_from_t1 = st.session_state.get("separated_ligands", [])
+                sep_map = {
+                    f"{item['label']} [Separado]": item
+                    for item in separated_from_t1
+                }
+                sep_keys = {
+                    (item["resname"], int(item["resnum"]), str(item["chain"]))
+                    for item in separated_from_t1
+                }
+
+                # Evita duplicar ligandos que ya vienen marcados como [Separado] desde la Pestaña 1
+                base_lig_options = []
+                for lbl in (lig_options or []):
+                    try:
+                        rn, rest = lbl.split(" ", 1)
+                        rnum, ch = rest.split(":")
+                        if (rn, int(rnum), ch) not in sep_keys:
+                            base_lig_options.append(lbl)
+                    except Exception:
+                        base_lig_options.append(lbl)
+
+                cryst_options = list(sep_map.keys()) + base_lig_options
+
+                sources = (["Ligando cristalográfico del PDB"] if cryst_options else []) + \
                           ["Archivo externo (SDF, MOL2, PDB, SMI)", "SMILES pegados"]
                 source = st.radio("Origen del ligando:", sources, key="lig_source")
 
                 if source.startswith("Ligando cristalográfico"):
-                    lig_label = st.selectbox("Ligando:", lig_options, key=f"lig_{pdb_name}")
-                    resname, rest = lig_label.split(" ", 1)
-                    resnum, chain_id = rest.split(":")
-                    resnum = int(resnum)
+                    lig_label = st.selectbox("Ligando:", cryst_options, key=f"lig_{pdb_name}")
+
+                    if lig_label in sep_map:
+                        sep_item = sep_map[lig_label]
+                        resname = sep_item["resname"]
+                        resnum = int(sep_item["resnum"])
+                        chain_id = sep_item["chain"]
+                        cryst_lig_pdb = sep_item["pdb_str"]
+                        st.caption(f"Origen: residuo no conservado en estructura `{sep_item.get('source_structure', pdb_name)}`.")
+                    else:
+                        resname, rest = lig_label.split(" ", 1)
+                        resnum, chain_id = rest.split(":")
+                        resnum = int(resnum)
+                        cryst_lig_pdb = extract_single_ligand(raw_pdb, resname, resnum, chain_id)
 
                     smi_key = f"smiles_{pdb_name}_{lig_label}"
                     ensure_smiles(pdb_name, lig_label, resname)
@@ -5696,7 +6526,7 @@ with tab3:
                                  key="btn_lig"):
                         try:
                             with st.spinner("Preparando ligando..."):
-                                lig_pdb = extract_single_ligand(raw_pdb, resname, resnum, chain_id)
+                                lig_pdb = cryst_lig_pdb or extract_single_ligand(raw_pdb, resname, resnum, chain_id)
                                 prep = prepare_ligand(lig_pdb, smiles, ph, resname)
                                 prep["ok"] = True
                             st.session_state["lig_prep"] = (lig_sig, prep)
@@ -5731,14 +6561,13 @@ with tab3:
                         if st.button("⚗️ Preparar ligando(s)", type="primary", width='stretch',
                                      key="btn_ext"):
                             try:
-                                # Si la entrada es SMILES (.smi / .txt), extraemos también el texto original de cada línea
                                 smi_list = []
                                 if ext_data[0].lower().endswith((".smi", ".txt")):
                                     for raw_l in ext_data[1].decode("utf-8", errors="ignore").splitlines():
                                         raw_l = raw_l.strip()
                                         if raw_l and not raw_l.startswith("#"):
                                             smi_list.append(raw_l.split()[0])
-                    
+
                                 mols = read_external_ligands(*ext_data)
                                 if not mols:
                                     raise ValueError("No se encontró ninguna molécula en la entrada.")
@@ -6635,6 +7464,171 @@ with tab5:
                     pdb_name = safe_name(up_prot6.name.rsplit(".", 1)[0])
                 st.caption("💡 Asegúrate de que el archivo `.pdb` subido ya contenga los hidrógenos y estados de protonación deseados (p. ej. `protein_amber.pdb`).")
                 
+        # --- Cofactores / iones retenidos desde la pestaña 1 para .itp y script HPC ---
+        retained_cofactors = list(st.session_state.get("retained_cofactors", []))
+        short_to_raw = st.session_state.get("resname_short_to_raw", {})
+        extracted_cofactor_pdbs: dict[str, str] = st.session_state.get("retained_cofactor_pdbs", {})
+        
+        ion_specs: list[IonCofactorSpec] = []
+        organic_specs: list[OrganicCofactorSpec] = []
+        cofactor_pdb_files: dict[str, str] = {}
+        hpc_script: str | None = None
+        
+        if retained_cofactors:
+            st.markdown("#### Cofactores / iones retenidos (parametrización .itp / HPC)")
+            st.caption(
+                "Los residuos excluidos automáticamente por `pdb2gmx` con AMBER requieren `.itp` propio "
+                "(puedes generar `.itp` directos para iones o exportar el script para ACPYPE/AmberTools en el clúster)."
+            )
+        
+            for code in retained_cofactors:
+                orig_label = short_to_raw.get(code, code)
+                title = f"Residuo retenido: {code}" + (f" (origen: {orig_label})" if orig_label != code else "")
+                with st.expander(title, expanded=False):
+                    kind_cof = st.selectbox(
+                        "Clasificación",
+                        ["Cofactor / ligando orgánico (HPC / ACPYPE)", "Ion monoatómico (.itp directo)"],
+                        key=f"gm_cof_kind_{code}",
+                    )
+                    count_cof = st.number_input(
+                        "Número de copias",
+                        min_value=1,
+                        step=1,
+                        value=1,
+                        key=f"gm_cof_cnt_{code}",
+                    )
+        
+                    if kind_cof.startswith("Ion"):
+                        c1, c2, c3 = st.columns(3)
+                        atom_nm = c1.text_input("Nombre de átomo", value=code[:2], key=f"gm_ion_at_{code}")
+                        z_val = c2.number_input(
+                            "Z (núm. atómico)",
+                            min_value=1,
+                            max_value=118,
+                            value=57 if "L" in code else 12,
+                            key=f"gm_ion_z_{code}",
+                        )
+                        mass_val = c3.number_input(
+                            "Masa (u)",
+                            min_value=1.0,
+                            value=138.905 if z_val == 57 else 24.305,
+                            format="%.4f",
+                            key=f"gm_ion_m_{code}",
+                        )
+        
+                        c4, c5, c6 = st.columns(3)
+                        q_ion = c4.number_input(
+                            "Carga formal",
+                            value=3.0 if z_val == 57 else 2.0,
+                            step=0.5,
+                            format="%.2f",
+                            key=f"gm_ion_q_{code}",
+                        )
+                        sig_ion = c5.number_input(
+                            "Sigma (nm)",
+                            min_value=0.01,
+                            value=0.314,
+                            step=0.005,
+                            format="%.4f",
+                            key=f"gm_ion_sig_{code}",
+                        )
+                        eps_ion = c6.number_input(
+                            "Epsilon (kJ/mol)",
+                            min_value=0.0001,
+                            value=0.05,
+                            step=0.01,
+                            format="%.4f",
+                            key=f"gm_ion_eps_{code}",
+                        )
+        
+                        ion_spec = IonCofactorSpec(
+                            resname=code,
+                            atom_name=atom_nm,
+                            atomic_number=int(z_val),
+                            mass=float(mass_val),
+                            charge=float(q_ion),
+                            sigma_nm=float(sig_ion),
+                            epsilon_kj_mol=float(eps_ion),
+                            count=int(count_cof),
+                        )
+                        ion_specs.append(ion_spec)
+                        st.download_button(
+                            label=f"⬇️ Descargar {ion_spec.resolved_itp_filename()}",
+                            data=build_ion_itp(ion_spec),
+                            file_name=ion_spec.resolved_itp_filename(),
+                            mime="text/plain",
+                            key=f"gm_dl_ion_{code}",
+                        )
+                    else:
+                        c1, c2 = st.columns(2)
+                        pdb_cof = c1.text_input(
+                            "Archivo PDB limpio de entrada",
+                            value=f"{code}_H.pdb",
+                            key=f"gm_org_pdb_{code}",
+                        )
+                        q_org = c2.number_input("Carga neta formal", value=0, step=1, key=f"gm_org_q_{code}")
+        
+                        pdb_target_name = (pdb_cof or "").strip() or f"{code}_H.pdb"
+                        if code in extracted_cofactor_pdbs and extracted_cofactor_pdbs[code]:
+                            cofactor_pdb_files[pdb_target_name] = extracted_cofactor_pdbs[code]
+                            st.caption(
+                                f"PDB extraído de la pestaña 1 listo para incluirse como `{pdb_target_name}` en el ZIP."
+                            )
+                        else:
+                            st.caption(
+                                f"No se encontró PDB extraído en la pestaña 1 para `{code}`; "
+                                f"deberás aportar `{pdb_target_name}` en el HPC."
+                            )
+        
+                        organic_specs.append(
+                            OrganicCofactorSpec(
+                                mol_name=code,
+                                pdb_filename=pdb_target_name,
+                                net_charge=int(q_org),
+                                count=int(count_cof),
+                            )
+                        )
+        
+            if organic_specs or ion_specs:
+                chg_default = (st.session_state.get("gm_hpc_chg") or "bcc").strip() or "bcc"
+                at_default = (st.session_state.get("gm_hpc_at") or "gaff2").strip() or "gaff2"
+                env_default = st.session_state.get("gm_hpc_env", "# module load gromacs ambertools acpype")
+        
+                with st.expander("🖥️ Script para parametrizar en el superordenador (ACPYPE / AmberTools)", expanded=False):
+                    hpc_c1, hpc_c2 = st.columns(2)
+                    chg_method = hpc_c1.text_input("Método de carga (acpype -c / antechamber -c)", value=chg_default, key="gm_hpc_chg")
+                    at_type = hpc_c2.text_input("Tipo de átomo (acpype -a / antechamber -at)", value=at_default, key="gm_hpc_at")
+                    hpc_env_cmd = st.text_area(
+                        "Comandos de entorno / módulos en el HPC:",
+                        value=env_default,
+                        height=68,
+                        key="gm_hpc_env",
+                    )
+                    hpc_script = build_hpc_cofactors_script(
+                        organic_cofactors=organic_specs,
+                        ions=ion_specs,
+                        charge_method=(chg_method or "bcc").strip() or "bcc",
+                        atom_type=(at_type or "gaff2").strip() or "gaff2",
+                        hpc_setup_cmd=hpc_env_cmd,
+                    )
+                    st.download_button(
+                        label="⬇️ Descargar prepare_cofactors_hpc.sh",
+                        data=hpc_script,
+                        file_name="prepare_cofactors_hpc.sh",
+                        mime="text/x-sh",
+                        key="gm_dl_hpc_sh",
+                    )
+        
+                # Fallback si el expander está cerrado: usa los valores actuales en session_state
+                if hpc_script is None:
+                    hpc_script = build_hpc_cofactors_script(
+                        organic_cofactors=organic_specs,
+                        ions=ion_specs,
+                        charge_method=(st.session_state.get("gm_hpc_chg") or chg_default).strip() or "bcc",
+                        atom_type=(st.session_state.get("gm_hpc_at") or at_default).strip() or "gaff2",
+                        hpc_setup_cmd=st.session_state.get("gm_hpc_env", env_default),
+                    )
+        
         st.markdown("#### Parámetros")
         pa, pb, pc = st.columns(3)
         with pa:
@@ -6686,12 +7680,18 @@ with tab5:
                                 format_func=lambda c: "AM1-BCC (recomendado, más lento)" if c == "bcc"
                                 else "Gasteiger (rápido, menos preciso)")
 
+        cof_sig6 = tuple(
+            sorted(
+                [("ion", i.resname, i.charge, i.sigma_nm, i.epsilon_kj_mol, i.count) for i in ion_specs]
+                + [("org", c.mol_name, c.pdb_filename, c.net_charge, c.count) for c in organic_specs]
+            )
+        )
         p6 = dict(ff=ff6, water=water6, box=box6, dist=float(dist6), conc=float(conc6), temp=float(temp6),
                   pres=float(pres6), dt=dt6 / 1000.0, em_steps=int(em6), nvt_ps=float(nvt6),
                   npt_ps=float(npt6), prod_ns=float(prod6), out_ps=float(out6), gaff=gaff6, charges=charges6,
                   partition=part6)
         prot_hash6 = hashlib.md5(protein_text6.encode()).hexdigest()[:8] if protein_text6 else "no_prot"
-        sig6 = (kind, lig_desc, tuple(sorted(p6.items())), prot_hash6)
+        sig6 = (kind, lig_desc, tuple(sorted(p6.items())), prot_hash6, cof_sig6)
 
         if st.button("📦 Generar paquete GROMACS", type="primary", width='stretch', key="gm_go"):
             if not protein_text6:
@@ -6721,33 +7721,90 @@ with tab5:
                         ligand6 = (mol2_6, sdf6, net6)
 
                     files6, info6 = build_gmx_package(p6, filtered_protein_pdb, ligand6, lig_files6)
+                    info6 = dict(info6 or {})
+                    info6.setdefault("changes", {})
+                    info6.setdefault("n_prot_atoms", 0)
                     info6["skipped_hets"] = sorted(skipped_hets)
 
                     # 2. Renombrar CYS sin HG a CYX (puentes disulfuro) en protein_amber.pdb
-                    cys_atoms = {}
-                    for l in files6["protein_amber.pdb"].splitlines():
-                        if l.startswith("ATOM") and l[17:20].strip() == "CYS":
-                            cys_atoms.setdefault((l[21], l[22:27]), set()).add(l[12:16].strip())
-                    cyx_keys = {k for k, at in cys_atoms.items() if at and "HG" not in at}
-                    if cyx_keys:
-                        patched_prot = []
+                    if "protein_amber.pdb" in files6:
+                        cys_atoms = {}
                         for l in files6["protein_amber.pdb"].splitlines():
-                            if l.startswith("ATOM") and (l[21], l[22:27]) in cyx_keys:
-                                l = l[:17] + "CYX" + l[20:]
-                            patched_prot.append(l)
-                        files6["protein_amber.pdb"] = "\n".join(patched_prot) + "\n"
-                        info6["changes"]["CYX"] = len(cyx_keys)
+                            if l.startswith("ATOM") and l[17:20].strip() == "CYS":
+                                cys_atoms.setdefault((l[21], l[22:27]), set()).add(l[12:16].strip())
+                        cyx_keys = {k for k, at in cys_atoms.items() if at and "HG" not in at}
+                        if cyx_keys:
+                            patched_prot = []
+                            for l in files6["protein_amber.pdb"].splitlines():
+                                if l.startswith("ATOM") and (l[21], l[22:27]) in cyx_keys:
+                                    l = l[:17] + "CYX" + l[20:]
+                                patched_prot.append(l)
+                            files6["protein_amber.pdb"] = "\n".join(patched_prot) + "\n"
+                            info6["changes"]["CYX"] = len(cyx_keys)
 
                     built_msg, build_log, summ6 = None, "", None
                     build_err = None
+
+                    files6["README.md"] = build_gmx_readme(
+                        p6, has_lig6, net6, info6["changes"], info6["n_prot_atoms"]
+                    )
+
+                    if organic_specs or ion_specs:
+                        if "topol.top" in files6 or "run_gromacs.sh" in files6:
+                            new_topol, new_run_sh = update_topol_and_run_script(
+                                topol_text=files6.get("topol.top", ""),
+                                run_script_text=files6.get("run_gromacs.sh", ""),
+                                ion_specs=ion_specs,
+                                organic_specs=organic_specs,
+                                cofactors_dir="cofactors_hpc",
+                            )
+                            if "topol.top" in files6:
+                                files6["topol.top"] = new_topol
+                            if "run_gromacs.sh" in files6:
+                                files6["run_gromacs.sh"] = new_run_sh
                     
-                    files6["README.md"] = build_gmx_readme(p6, has_lig6, net6, info6["changes"],
-                                                           info6["n_prot_atoms"])
+                    raw_zip = zip_bytes(files6)
+                    if organic_specs or ion_specs or cofactor_pdb_files:
+                        script_to_pack = (
+                            hpc_script
+                            if ("hpc_script" in locals() and hpc_script)
+                            else (
+                                build_hpc_cofactors_script(
+                                    organic_cofactors=organic_specs,
+                                    ions=ion_specs,
+                                )
+                                if (organic_specs or ion_specs)
+                                else None
+                            )
+                        )
+                        final_zip = inject_cofactors_into_gmx_zip(
+                            base_zip_bytes=raw_zip,
+                            ion_specs=ion_specs,
+                            organic_specs=organic_specs,
+                            hpc_script_text=script_to_pack,
+                            cofactor_pdb_files=cofactor_pdb_files,
+                            subdir="cofactors_hpc",
+                        )
+                    else:
+                        final_zip = raw_zip
+                    
+                    with zipfile.ZipFile(io.BytesIO(final_zip), "r") as zf_check:
+                        packed_files = sorted(zf_check.namelist())
+
                     st.session_state["gmx_pkg"] = {
-                        "sig": sig6, "zip": zip_bytes(files6), "files": sorted(files6),
-                        "script": files6["run_gromacs.sh"], "mdp": {k: v for k, v in files6.items() if k.startswith("mdp/")},
-                        "summary": summ6 if built_msg else None, "built_msg": built_msg, "build_err": build_err,
-                        "log": build_log, "info": info6, "net": net6, "lig_params": bool(lig_files6)}
+                        "sig": sig6,
+                        "zip": final_zip,
+                        "files": packed_files,
+                        "script": files6.get("run_gromacs.sh", ""),
+                        "mdp": {k: v for k, v in files6.items() if k.startswith("mdp/")},
+                        "summary": summ6 if built_msg else None,
+                        "built_msg": built_msg,
+                        "build_err": build_err,
+                        "log": build_log,
+                        "info": info6,
+                        "net": net6,
+                        "lig_params": bool(lig_files6),
+                    }
                 except Exception as e:
                     st.session_state.pop("gmx_pkg", None)
                     st.error(f"No se pudo generar el paquete: {e}")
@@ -6756,13 +7813,17 @@ with tab5:
         if pkg and pkg["sig"] == sig6:
             name6 = f"{pdb_name}_{safe_name(lig_desc) if has_lig6 else 'apo'}_gromacs"
             if pkg["info"].get("skipped_hets"):
-                st.warning("Se excluyeron cofactores/HETATM no soportados automáticamente por AMBER en `pdb2gmx`: "
-                           f"**{', '.join(pkg['info']['skipped_hets'])}** (requieren parametrización `.itp` propia).")
+                st.warning(
+                    "Se excluyeron cofactores/HETATM no soportados automáticamente por AMBER en `pdb2gmx`: "
+                    f"**{', '.join(pkg['info']['skipped_hets'])}** (requieren parametrización `.itp` propia)."
+                )
             if pkg["build_err"]:
                 st.warning("El paquete se generó, pero la construcción con GROMACS falló: " + pkg["build_err"])
             elif pkg["built_msg"]:
-                st.success("✅ Sistema construido y validado con `grompp` (minimización, NVT, NPT y producción): "
-                           + pkg["built_msg"])
+                st.success(
+                    "✅ Sistema construido y validado con `grompp` (minimización, NVT, NPT y producción): "
+                    + pkg["built_msg"]
+                )
                 s_ = pkg["summary"]
                 m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Átomos", f"{s_['atoms']:,}")
@@ -6772,14 +7833,28 @@ with tab5:
             else:
                 st.success("✅ Paquete generado.")
             if has_lig6:
-                st.caption(f"Ligando: carga neta {pkg['net']:+d} · " +
-                           ("topología GAFF generada aquí con acpype." if pkg["lig_params"] else
-                            "sin topología: el script ejecutará acpype donde corras GROMACS."))
+                st.caption(
+                    f"Ligando: carga neta {pkg['net']:+d} · "
+                    + (
+                        "topología GAFF generada aquí con acpype."
+                        if pkg["lig_params"]
+                        else "sin topología: el script ejecutará acpype donde corras GROMACS."
+                    )
+                )
             if pkg["info"]["changes"]:
-                st.caption("Estados de protonación respetados: " +
-                           ", ".join(f"{v} × {k}" for k, v in sorted(pkg["info"]["changes"].items())))
-            st.download_button("📥 Descargar paquete GROMACS (.zip)", pkg["zip"], file_name=f"{name6}.zip",
-                               mime="application/zip", type="primary", width='stretch', key="gm_dl")
+                st.caption(
+                    "Estados de protonación respetados: "
+                    + ", ".join(f"{v} × {k}" for k, v in sorted(pkg["info"]["changes"].items()))
+                )
+            st.download_button(
+                "📥 Descargar paquete GROMACS (.zip)",
+                pkg["zip"],
+                file_name=f"{name6}.zip",
+                mime="application/zip",
+                type="primary",
+                width='stretch',
+                key="gm_dl",
+            )
             with st.expander("📄 Archivos del paquete"):
                 st.code("\n".join(pkg["files"]), language="text")
             with st.expander("▶️ run_gromacs.sh (flujo completo)"):
@@ -6791,7 +7866,7 @@ with tab5:
                 with st.expander("🧾 Registro de GROMACS"):
                     st.code(pkg["log"][-6000:], language="text")
         elif pkg:
-            st.caption("Los ajustes han cambiado: pulsa de nuevo «Generar paquete GROMACS».")
+            st.caption("Los ajustes han cambiado: pulsa de nuevo «Generar paquete GROMACS».")   
             
 with tab6:
     st.markdown("### ⚡ Entrada para OpenMM (Dinámica Molecular en GPU)")
