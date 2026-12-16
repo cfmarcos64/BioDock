@@ -2415,6 +2415,123 @@ if __name__ == "__main__":
     main()
 '''
 
+def build_vina_colab_notebook(
+    pdb_name,
+    dock_name,
+    cfg_file,
+    out_file,
+    log_file,
+    mode="full",  # "full" | "local"
+):
+    """Genera un cuaderno .ipynb listo para ejecutar AutoDock Vina en Google Colab."""
+    title_mode = (
+        "Re-puntuación Local y Minimización con AutoDock Vina"
+        if mode == "local"
+        else "Docking Molecular con AutoDock Vina"
+    )
+
+    intro_md = (
+        f"# 🧪 {title_mode} — BioDock Studio\n"
+        f"**Sistema:** `{pdb_name}` · **Ligando:** `{dock_name}`\n\n"
+        f"### Instrucciones en Google Colab:\n"
+        f"1. Sube el archivo `.zip` descargado desde la Pestaña 3 de **BioDock Studio** al panel de archivos de Colab (icono de carpeta a la izquierda).\n"
+        f"2. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
+        f"3. Al finalizar, se descargará automáticamente `{out_file}` para analizarlo en la **Pestaña 4 (Resultados de Docking)** de BioDock Studio."
+    )
+
+    cell_1 = (
+        "# Celda 1: Instalar AutoDock Vina y descomprimir paquete\n"
+        "!apt-get -qq update && apt-get -qq install -y autodock-vina\n"
+        "!unzip -oq *.zip -d docking_run\n"
+        "%cd docking_run\n"
+        "!ls -la"
+    )
+
+    if mode == "local":
+        cell_2 = (
+            f"# Celda 2: Ejecutar AutoDock Vina (--score_only y --local_only) guardando salida en {log_file}\n"
+            f"!echo '=== 1. Evaluación estática (--score_only) ===' > {log_file}\n"
+            f"!vina --config {cfg_file} --score_only >> {log_file} 2>&1\n"
+            f"!echo '\\n=== 2. Minimización local (--local_only) ===' >> {log_file}\n"
+            f"!vina --config {cfg_file} --local_only --out {out_file} >> {log_file} 2>&1\n"
+            f"!cat {log_file}"
+        )
+    else:
+        cell_2 = (
+            f"# Celda 2: Ejecutar AutoDock Vina v1.2.5 redirigiendo la salida estándar a {log_file}\n"
+            f"!vina --config {cfg_file} --out {out_file} > {log_file} 2>&1\n"
+            f"!cat {log_file}"
+        )
+
+    cell_3 = (
+        f"# Celda 3: Descargar el archivo de poses resultante\n"
+        f"from google.colab import files\n"
+        f"files.download(\"{out_file}\")"
+    )
+
+    return make_colab_notebook([
+        ("markdown", intro_md),
+        ("code", cell_1),
+        ("code", cell_2),
+        ("code", cell_3),
+    ])
+
+
+def build_batch_vina_colab_notebook(
+    pdb_name,
+    n_ligands,
+    cfg_file="vina_config.txt",
+):
+    """Genera un cuaderno .ipynb para cribado virtual multiligando con AutoDock Vina en Google Colab."""
+    intro_md = (
+        f"# 🧪 Cribado Virtual Masivo ({n_ligands} ligandos) con AutoDock Vina — BioDock Studio\n"
+        f"**Receptor:** `{pdb_name}` · **Total de ligandos:** `{n_ligands}`\n\n"
+        f"### Instrucciones en Google Colab:\n"
+        f"1. Sube el archivo `.zip` de cribado descargado desde la Pestaña 3 de **BioDock Studio** al panel de archivos de Colab (icono de carpeta a la izquierda).\n"
+        f"2. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
+        f"3. Al finalizar, se descargará `{pdb_name}_screening_results.zip` con `ranking_vina.csv` y todos los archivos `<ligando>_out.pdbqt` para inspeccionarlos en la **Pestaña 4** de BioDock Studio."
+    )
+
+    cell_1 = (
+        "# Celda 1: Instalar AutoDock Vina y descomprimir paquete de cribado\n"
+        "!apt-get -qq update && apt-get -qq install -y autodock-vina\n"
+        "!unzip -oq *.zip -d screening_run\n"
+        "%cd screening_run\n"
+        "!ls -la"
+    )
+
+    cell_2 = (
+        "# Celda 2: Ejecutar cribado completo y generar ranking_vina.csv\n"
+        "!python3 run_vina.py --cpu $(nproc)\n"
+        "import pandas as pd\n"
+        "from pathlib import Path\n"
+        "if Path('ranking_vina.csv').exists():\n"
+        "    display(pd.read_csv('ranking_vina.csv').head(20))"
+    )
+
+    cell_3 = (
+        f"# Celda 3: Empaquetar resultados y ranking y descargar ZIP\n"
+        f"import shutil\n"
+        f"from pathlib import Path\n"
+        f"from google.colab import files\n\n"
+        f"out_pkg = Path('{pdb_name}_screening_results')\n"
+        f"out_pkg.mkdir(exist_ok=True)\n"
+        f"if Path('ranking_vina.csv').exists():\n"
+        f"    shutil.copy('ranking_vina.csv', out_pkg / 'ranking_vina.csv')\n"
+        f"if Path('results').exists():\n"
+        f"    shutil.copytree('results', out_pkg / 'results', dirs_exist_ok=True)\n\n"
+        f"zip_path = shutil.make_archive(str(out_pkg), 'zip', root_dir='.', base_dir=out_pkg.name)\n"
+        f"files.download(zip_path)"
+    )
+
+    return make_colab_notebook([
+        ("markdown", intro_md),
+        ("code", cell_1),
+        ("code", cell_2),
+        ("code", cell_3),
+    ])
+
+
 def build_single_vina_package(
     pdb_name,
     dock_name,
@@ -2433,6 +2550,7 @@ def build_single_vina_package(
     rec_file = f"{pdb_name}_receptor.pdbqt"
     lig_file = f"{dock_name}.pdbqt"
     cfg_file = f"{pdb_name}_{dock_name}_vina_config.txt"
+    ipynb_file = f"{pdb_name}_{dock_name}_Vina_Colab.ipynb"
     part_line = f"#SBATCH --partition={partition}\n" if partition else ""
 
     if mode == "local":
@@ -2536,11 +2654,24 @@ echo "¡Re-puntuación y minimización local finalizadas!"
             f"sin realizar búsqueda conformacional global:\n"
             f"1. **`--score_only`**: puntúa las coordenadas exactas de entrada sin mover ningún átomo.\n"
             f"2. **`--local_only`**: relaja localmente torsiones y choques estéricos cercanos y guarda `{out_file}`.\n\n"
-            f"## Ejecución en PC local\n"
+            f"## Contenido del paquete\n"
+            f"- `{rec_file}`: Receptor preparado en formato PDBQT rígido.\n"
+            f"- `{lig_file}`: Ligando protonado en formato PDBQT.\n"
+            f"- `{cfg_file}`: Coordenadas de la caja y parámetros de Vina.\n"
+            f"- `{ipynb_file}`: Cuaderno listo para ejecutar en **Google Colab** sin instalar nada en tu PC.\n"
+            f"- `run_vina.py`: Script de ejecución automática en **PC local**.\n"
+            f"- `{sh_file}`: Script de envío a cola **SLURM** en clúster HPC.\n\n"
+            f"---\n\n"
+            f"## Opción A: Ejecución en Google Colab (sin instalación local)\n"
+            f"1. Abre [Google Colab](https://colab.research.google.com/) y sube el cuaderno **`{ipynb_file}`**.\n"
+            f"2. Sube también este archivo **`.zip` completo** al panel de archivos de Colab (icono de carpeta a la izquierda).\n"
+            f"3. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
+            f"4. Al finalizar se descargará **`{out_file}`**, que podrás inspeccionar en la Pestaña 4 de BioDock Studio.\n\n"
+            f"## Opción B: Ejecución en PC local (Windows / Linux / macOS)\n"
             f"```bash\n"
             f"python run_vina.py\n"
             f"```\n\n"
-            f"## Ejecución en clúster HPC (SLURM)\n"
+            f"## Opción C: Ejecución en clúster HPC (SLURM)\n"
             f"```bash\n"
             f"sbatch {sh_file}\n"
             f"```\n"
@@ -2629,20 +2760,43 @@ echo "¡Trabajo finalizado con éxito!"
 
         readme_txt = (
             f"# Docking Molecular con AutoDock Vina — BioDock Studio\n\n"
-            f"## Ejecución en PC local\n"
+            f"## Contenido del paquete\n"
+            f"- `{rec_file}`: Receptor preparado en formato PDBQT rígido.\n"
+            f"- `{lig_file}`: Ligando protonado y listo para docking en formato PDBQT.\n"
+            f"- `{cfg_file}`: Coordenadas de la caja y parámetros de búsqueda de Vina.\n"
+            f"- `{ipynb_file}`: Cuaderno Jupyter listo para ejecutar AutoDock Vina en **Google Colab**.\n"
+            f"- `run_vina.py`: Script de ejecución automática en **PC local**.\n"
+            f"- `{sh_file}`: Script de envío a cola **SLURM** en clúster HPC.\n\n"
+            f"---\n\n"
+            f"## Opción A: Ejecución en Google Colab (sin instalación local)\n"
+            f"1. Abre [Google Colab](https://colab.research.google.com/) y sube el cuaderno **`{ipynb_file}`** (extraído de este ZIP).\n"
+            f"2. Sube también este archivo **`.zip` completo** al panel de archivos de Colab (icono de carpeta a la izquierda).\n"
+            f"3. Ejecuta todas las celdas (**Entorno de ejecución → Ejecutar todas** o `Ctrl+F9`).\n"
+            f"4. Al finalizar, se descargará **`{out_file}`** con las poses obtenidas para analizarlas en la Pestaña 4 de BioDock Studio.\n\n"
+            f"## Opción B: Ejecución en PC local (Windows / Linux / macOS)\n"
             f"```bash\n"
             f"python run_vina.py\n"
             f"```\n\n"
-            f"## Ejecución en clúster HPC (SLURM)\n"
+            f"## Opción C: Ejecución en clúster HPC (SLURM)\n"
             f"```bash\n"
             f"sbatch {sh_file}\n"
             f"```\n"
         )
 
+    colab_ipynb = build_vina_colab_notebook(
+        pdb_name=pdb_name,
+        dock_name=dock_name,
+        cfg_file=cfg_file,
+        out_file=out_file,
+        log_file=log_file,
+        mode=mode,
+    )
+
     files = {
         cfg_file: cfg_txt,
         sh_file: slurm_sh,
         "run_vina.py": run_py,
+        ipynb_file: colab_ipynb,
         "README.md": readme_txt,
     }
     if receptor_pdbqt:
@@ -2889,6 +3043,16 @@ if [ "${{DONE_COUNT}}" -ge "${{TOTAL_LIGS}}" ]; then
 fi
 """
     files["run_vina_hpc.sh"] = run_vina_hpc
+    
+    
+    ipynb_file = f"{pdb_name}_Screening_Vina_Colab.ipynb"
+    colab_ipynb = build_batch_vina_colab_notebook(
+        pdb_name=pdb_name,
+        n_ligands=n_ligs,
+        cfg_file="vina_config.txt",
+    )
+    files[ipynb_file] = colab_ipynb
+    
 
     # 5. Guía de ejecución (README.md)
     readme_batch = (
@@ -2898,10 +3062,17 @@ fi
         f"- `ligands/*.pdbqt`: {n_ligs} ligandos protonados y listos para docking.\n"
         f"- `ligands_list.txt`: Índice ordenado de los ligandos.\n"
         f"- `vina_config.txt`: Coordenadas de la caja y parámetros de búsqueda (compartido por local y HPC).\n"
+        f"- `{ipynb_file}`: Cuaderno Jupyter listo para ejecutar el cribado en **Google Colab**.\n"
         f"- `run_vina.py`: Orquestador para **PC local** (Windows/Linux/macOS) y generador de tabla de resultados.\n"
         f"- `run_vina_hpc.sh`: Script **SLURM Job Array** para ejecución paralela en clúster HPC.\n\n"
         f"---\n\n"
-        f"## Opción A: Ejecución en PC local (Windows / Linux / macOS)\n"
+        f"## Opción A: Ejecución en Google Colab (sin instalación local ni HPC)\n"
+        f"1. Abre [Google Colab](https://colab.research.google.com/) y sube el cuaderno **`{ipynb_file}`** (extraído de este ZIP).\n"
+        f"2. Sube también este archivo **`.zip` completo** al panel de archivos de Colab (icono de carpeta a la izquierda).\n"
+        f"3. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
+        f"4. Al finalizar se descargará **`{pdb_name}_screening_results.zip`** con `ranking_vina.csv` y todas las poses en `results/`.\n\n"
+        f"---\n\n"
+        f"## Opción B: Ejecución en PC local (Windows / Linux / macOS)\n"
         f"1. Asegúrate de tener `vina` y `python3` instalados y accesibles en tu terminal.\n"
         f"2. Descomprime este archivo ZIP y entra en la carpeta desde la terminal:\n"
         f"   ```bash\n"
@@ -2910,7 +3081,7 @@ fi
         f"   *(Opcional: usa `python run_vina.py --cpu 4` para fijar los núcleos por ligando).*\n"
         f"3. Al finalizar, encontrarás todas las poses en `results/` y la tabla ordenada por afinidad en **`ranking_vina.csv`**.\n\n"
         f"---\n\n"
-        f"## Opción B: Ejecución en clúster HPC (SLURM)\n"
+        f"## Opción C: Ejecución en clúster HPC (SLURM)\n"
         f"1. Sube la carpeta descomprimida al clúster (p. ej. vía `scp` o `rsync`).\n"
         f"2. Crea las carpetas de salida y envía el *Job Array* a la cola:\n"
         f"   ```bash\n"
@@ -2918,13 +3089,14 @@ fi
         f"   sbatch run_vina_hpc.sh\n"
         f"   ```\n"
         f"3. Puedes vigilar el progreso con `squeue -u $USER`.\n"
-        f"4. Cuando finalicen todas las tareas, genera el ranking consolidado ejecutando:\n"
+        f"4. Cuando finalicen todas las tareas, si no se generó automáticamente, ejecuta:\n"
         f"   ```bash\n"
         f"   python run_vina.py --summarize\n"
         f"   ```\n"
         f"   Esto creará el archivo **`ranking_vina.csv`** ordenado de mejor a peor afinidad (kcal/mol).\n"
     )
     files["README.md"] = readme_batch
+    
     return files
 
 
@@ -4332,8 +4504,9 @@ def build_boltz_colab_notebook(protein_tag, boltz_yaml):
                      f"3. Al finalizar, se descargará `{protein_tag}_boltz_results.zip` listo para auditarlo en la Pestaña 1 (*Auditor de Confianza IA*) de **BioDock Studio**."),
         ("code", "# 1. Verificar GPU asignada en Colab\n"
                  "!nvidia-smi"),
-        ("code", "# 2. Instalar Boltz-2\n"
-                 "!pip install -q boltz"),
+        ("code", "# 2. Instalar Boltz-2 en entorno aislado Python 3.12 con uv (~1 min)\n"
+                 "!pip install -q uv\n"
+                 "!uv venv /opt/boltz_env --python 3.12 && uv pip install --python /opt/boltz_env/bin/python boltz"),
         ("code", f"# 3. Escribir configuración YAML generada por BioDock Studio\n"
                  f"yaml_content = {boltz_yaml!r}\n\n"
                  f"with open('{protein_tag}.yaml', 'w', encoding='utf-8') as f:\n"
@@ -4341,7 +4514,7 @@ def build_boltz_colab_notebook(protein_tag, boltz_yaml):
                  f"print('Archivo {protein_tag}.yaml guardado correctamente:')\n"
                  f"print(yaml_content)"),
         ("code", f"# 4. Ejecutar predicción con Boltz-2 (usando servidor MSA remoto)\n"
-                 f"!boltz predict {protein_tag}.yaml \\\n"
+                 f"!/opt/boltz_env/bin/boltz predict {protein_tag}.yaml \\\n"
                  f"    --accelerator gpu \\\n"
                  f"    --devices 1 \\\n"
                  f"    --use_msa_server \\\n"
@@ -7291,6 +7464,33 @@ with tab3:
                         width='stretch',
                         key=f"dl_batch_vina_{pdb_name}_{len(ok_multi_ligs)}"
                     )
+                    
+                    batch_ipynb_name = f"{pdb_name}_Screening_Vina_Colab.ipynb"
+                    with st.expander("📖 Contenido del paquete de cribado y cómo ejecutarlo (Google Colab / PC local / SLURM)"):
+                        st.markdown(
+                            f"**Archivos incluidos en el `.zip`:**\n"
+                            f"* `{pdb_name}_receptor.pdbqt` (receptor preparado)\n"
+                            f"* `ligands/*.pdbqt` ({len(ok_multi_ligs)} ligandos) y `ligands_list.txt`\n"
+                            f"* `vina_config.txt` (coordenadas de la caja y parámetros)\n"
+                            f"* `{batch_ipynb_name}` (cuaderno listo para **Google Colab**)\n"
+                            f"* `run_vina.py` (ejecución en **PC local** y resumen de resultados)\n"
+                            f"* `run_vina_hpc.sh` (**Job Array SLURM** para clúster HPC)\n\n"
+                            f"#### 1. Ejecución en Google Colab (sin instalar Vina ni usar HPC)\n"
+                            f"Extrae `{batch_ipynb_name}` y súbelo a [Google Colab](https://colab.research.google.com/). "
+                            f"Sube también el `.zip` completo al panel lateral de archivos de Colab y pulsa **Ejecutar todas** (`Ctrl+F9`). "
+                            f"Al terminar se descargará `{pdb_name}_screening_results.zip` con `ranking_vina.csv` y todos los `_out.pdbqt`.\n\n"
+                            f"#### 2. Ejecución en PC local (Windows / Linux / macOS)\n"
+                            f"Descomprime el ZIP y ejecuta en esa carpeta (si estás en Windows, asegúrate de tener `vina` en el PATH o coloca `vina_1.2.7_win.exe` dentro de la misma carpeta):\n"
+                            f"```bash\n"
+                            f"python run_vina.py\n"
+                            f"```\n\n"
+                            f"#### 3. Ejecución en clúster HPC (SLURM Job Array)\n"
+                            f"Sube los archivos descomprimidos al clúster y envía el array de tareas:\n"
+                            f"```bash\n"
+                            f"mkdir -p logs results\n"
+                            f"sbatch run_vina_hpc.sh\n"
+                            f"```"
+                        )                    
 
                 else:
                     st.markdown("##### ⚙️ Modo de cálculo y generación de paquete (PC local + SLURM)")
@@ -7390,16 +7590,20 @@ with tab3:
                         key=f"dl_single_pkg_{pdb_name}_{dock_name}_{pkg_tag}"
                     )
 
-                    with st.expander("📖 Contenido del ZIP y cómo ejecutarlo (PC local vs. Clúster SLURM)"):
+                    ipynb_name = f"{pdb_name}_{dock_name}_Vina_Colab.ipynb"
+                    with st.expander("📖 Contenido del ZIP y cómo ejecutarlo (Google Colab / PC local / SLURM)"):
                         included_list = "\n".join(f"* `{fn}`" for fn in single_files.keys())
                         st.markdown(
                             f"**Archivos incluidos en el `.zip`:**\n{included_list}\n\n"
-                            f"#### 1. Ejecución en PC local\n"
-                            f"Descomprime el ZIP y ejecuta en esa carpeta (si estás en Windows, coloca `vina_1.2.7_win.exe` dentro de la misma carpeta):\n"
+                            f"#### 1. Ejecución en Google Colab (sin instalar Vina)\n"
+                            f"Extrae `{ipynb_name}` y súbelo a [Google Colab](https://colab.research.google.com/). "
+                            f"Sube también el archivo `.zip` completo al panel de archivos de Colab y pulsa **Ejecutar todas**.\n\n"
+                            f"#### 2. Ejecución en PC local\n"
+                            f"Descomprime el ZIP y ejecuta en esa carpeta (si estás en Windows, asegúrate de tener `vina` en el PATH o coloca `vina_1.2.7_win.exe` dentro de la misma carpeta):\n"
                             f"```bash\n"
                             f"python run_vina.py\n"
                             f"```\n\n"
-                            f"#### 2. Ejecución en clúster HPC (SLURM)\n"
+                            f"#### 3. Ejecución en clúster HPC (SLURM)\n"
                             f"Sube los archivos descomprimidos al clúster y envía el trabajo a la cola:\n"
                             f"```bash\n"
                             f"sbatch {sh_name}\n"
