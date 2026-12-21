@@ -4859,39 +4859,45 @@ python3 -u run_openmm.py
 
 def build_openmm_colab_notebook(job_name="openmm_md", has_ligand=False):
     """Genera un cuaderno .ipynb listo para ejecutar el paquete OpenMM en Google Colab con GPU."""
-    pkg_list = "openmm openmmforcefields openff-toolkit ambertools mdtraj" if has_ligand else "openmm mdtraj"
+    pkg_list = (
+        "python=3.11 'openmm<8.3' 'cuda-version=12.4' openmmforcefields openff-toolkit ambertools mdtraj importlib_resources"
+        if has_ligand
+        else "python=3.11 'openmm<8.3' 'cuda-version=12.4' mdtraj"
+    )
     cells = [
         ("markdown", f"# ⚡ Dinámica Molecular con OpenMM — BioDock Studio\n"
                      f"**Simulación:** `{job_name}`\n\n"
                      f"### Cómo ejecutar este cuaderno en Google Colab:\n"
                      f"1. Activa la aceleración por hardware: **Entorno de ejecución → Cambiar tipo de entorno de ejecución → GPU T4**.\n"
-                     f"2. Ejecuta la **Celda 1** para instalar OpenMM con soporte CUDA (el entorno se reiniciará automáticamente una vez).\n"
-                     f"3. Tras el reinicio, ejecuta las celdas **2, 3 y 4**.\n"
-                     f"   * *Nota:* Si abriste este `.ipynb` directamente en Colab sin subir el resto de archivos, la Celda 3 te pedirá subir el archivo `.zip` descargado desde BioDock Studio."),
-        ("code", "# 1. Instalar Conda + OpenMM con soporte CUDA en Google Colab\n"
-                 "# (Al terminar esta celda, Colab reiniciará el kernel automáticamente; es normal)\n"
-                 "!pip install -q condacolab\n"
-                 "import condacolab\n"
-                 "condacolab.install_mambaforge()"),
-        ("code", f"# 2. Instalar OpenMM y herramientas de análisis (MDTraj)\n"
-                 f"!mamba install -y -q -c conda-forge {pkg_list}\n"
+                     f"2. Ejecuta las celdas en orden (**1 → 2 → 3 → 4**). No es necesario reiniciar el kernel.\n"
+                     f"   * *Nota:* Si ya subiste el archivo `.zip` al panel de archivos de Colab, la Celda 2 lo descomprimirá automáticamente; si no, te pedirá subirlo."),
+        ("code", f"# 1. Instalar Micromamba + entorno aislado Python 3.11 con OpenMM (CUDA) y MDTraj\n"
+                 f"!curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C /usr/local/bin --strip-components=1 bin/micromamba\n"
+                 f"!micromamba create -y -n md_env -c conda-forge {pkg_list}\n"
                  f"!nvidia-smi"),
-        ("code", "# 3. Comprobar archivos del paquete (o subir el .zip de BioDock Studio si faltan)\n"
-                 "import os, zipfile\n\n"
+        ("code", "# 2. Comprobar archivos del paquete (descomprimir .zip existente o pedir subida)\n"
+                 "import glob, os, zipfile\n\n"
                  "if not os.path.exists('run_openmm.py'):\n"
-                 "    from google.colab import files\n"
-                 "    print('Sube el archivo .zip descargado desde la pestaña OpenMM de BioDock Studio:')\n"
-                 "    uploaded = files.upload()\n"
-                 "    for fname in uploaded:\n"
-                 "        if fname.endswith('.zip'):\n"
+                 "    existing_zips = [z for z in sorted(glob.glob('*.zip')) if not z.endswith('_resultados_md.zip')]\n"
+                 "    if existing_zips:\n"
+                 "        for fname in existing_zips:\n"
                  "            with zipfile.ZipFile(fname, 'r') as zf:\n"
                  "                zf.extractall('.')\n"
-                 "            print(f'Extraído: {fname}')\n"
+                 "            print(f'Extraído automáticamente: {fname}')\n"
+                 "    if not os.path.exists('run_openmm.py'):\n"
+                 "        from google.colab import files\n"
+                 "        print('Sube el archivo .zip descargado desde la pestaña OpenMM de BioDock Studio:')\n"
+                 "        uploaded = files.upload()\n"
+                 "        for fname in uploaded:\n"
+                 "            if fname.endswith('.zip'):\n"
+                 "                with zipfile.ZipFile(fname, 'r') as zf:\n"
+                 "                    zf.extractall('.')\n"
+                 "                print(f'Extraído: {fname}')\n"
                  "else:\n"
                  "    print('Archivos de entrada detectados en el directorio actual.')"),
-        ("code", "# 4. Ejecutar simulación de Dinámica Molecular y post-procesado (.xvg + dry)\n"
-                 "!python3 -u run_openmm.py"),
-        ("code", f"# 5. Empaquetar y descargar trayectorias ligeras y métricas .xvg\n"
+        ("code", "# 3. Ejecutar simulación de Dinámica Molecular y post-procesado (.xvg + dry)\n"
+                 "!MPLBACKEND=Agg micromamba run -n md_env python -u run_openmm.py"),
+        ("code", f"# 4. Empaquetar y descargar trayectorias ligeras y métricas .xvg\n"
                  f"import glob, zipfile\n\n"
                  f"out_zip = '{job_name}_resultados_md.zip'\n"
                  f"patterns = ['*.xvg', 'md_dry.pdb', 'md_dry.xtc', 'md_final.pdb', '*_scalars.csv']\n"
@@ -8687,7 +8693,7 @@ with tab7:
                 st.download_button(
                     "📥 Descargar tabla estadística (.csv)",
                     "\n".join(csv_lines).encode("utf-8"),
-                    file_name="resumen_gromacs_xvg.csv",
+                    file_name="resumen_MD_xvg.csv",
                     mime="text/csv",
                     key="xvg_dl_csv"
                 )
