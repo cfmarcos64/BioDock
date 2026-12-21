@@ -1,14 +1,37 @@
 # -*- coding: utf-8 -*-
 """
-Created on Wed Oct 28 13:15:12 2026
+BioDock Studio — Protein Parser, Inspector & Docking Prep
+=========================================================
 
-@author: Carlos Fernandez
+Autor: Carlos Fernández (creado el 28/10/2026)
+v12 — revisión estructural: el archivo se organiza en secciones numeradas que siguen el
+orden de las 7 pestañas de la aplicación.
 
-BioDock Studio: Protein Parser, Inspector & Docking Prep
-v11 — v10 + exportación a GROMACS (topologías proteína/ligando, .mdp, script del flujo completo y
-construcción/validación opcional del sistema si GROMACS está instalado).
+Índice del archivo
+------------------
+  0.1  Imports y dependencias opcionales
+  0.2  Constantes globales (residuos, aguas, iones)
+  0.3  Utilidades comunes a varias pestañas
+  A    Interacciones ligando–proteína (pestañas 1 y 4)
+  B    Exportación visual: PNG, ChimeraX y PyMOL (pestañas 1 y 4)
+  1    Pestaña 1 — Visor 3D y preparación de la estructura
+  2    Pestaña 2 — Propiedades fisicoquímicas y secuencia
+  3    Pestaña 3 — Preparación del docking (AutoDock Vina)
+  4    Pestaña 4 — Resultados de docking (poses, Ki y RMSD)
+  5    Pestaña 5 — Dinámica molecular con GROMACS
+  6    Pestaña 6 — Dinámica molecular con OpenMM (GPU)
+  7    Pestaña 7 — Análisis de trayectorias (.xvg)
+  8    Interfaz: configuración de página, estilos CSS y guía de usuario
+  9    Cabecera, estructura activa y creación de las 7 pestañas
+  10   Contenido de las pestañas (bloques `with tab1:` … `with tab7:`)
+
+Las secciones A y B agrupan el código compartido por más de una pestaña, para no duplicarlo.
 """
 
+
+# ==============================================================================
+# SECCION 0.1  IMPORTS Y DEPENDENCIAS OPCIONALES
+# ==============================================================================
 import base64
 import hashlib
 import html as html_lib
@@ -25,14 +48,20 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+
+import matplotlib
+matplotlib.use("Agg")          # backend sin ventana: la app solo guarda figuras
+import matplotlib.pyplot as plt
+import numpy as np
 import py3Dmol
 import streamlit as st
-import streamlit.components.v1 as components
 from Bio import PDB
 from Bio.SeqUtils import ProtParam
-from stmol import showmol
 from Bio.PDB import MMCIFParser, PDBIO
-import openbabel as ob
+
+
+from dataclasses import dataclass
+
 
 # Librerías opcionales para la preparación de docking
 try:
@@ -41,27 +70,1034 @@ try:
     HAS_RDKIT = True
 except Exception:
     HAS_RDKIT = False
+
+
 try:
     from openbabel import pybel
     HAS_OB = True
 except Exception:
     HAS_OB = False
+
+
 try:
     from meeko import MoleculePreparation, PDBQTWriterLegacy
     HAS_MEEKO = True
 except Exception:
     HAS_MEEKO = False
+
+
 try:
     from meeko import PDBQTMolecule, RDKitMolCreate
     HAS_MEEKO_READ = True
 except Exception:
     HAS_MEEKO_READ = False
+
+
 HAS_PLIP = HAS_OB and importlib.util.find_spec("plip") is not None
+
 HAS_PDB2PQR = all(importlib.util.find_spec(m) is not None for m in ("pdb2pqr", "propka"))
 
 
-# --- FUNCIONES AUXILIARES ---
+# ==============================================================================
+# SECCION 0.2  CONSTANTES GLOBALES (residuos, aguas, iones)
+# ==============================================================================
+AA_3TO1 = {
+    'ALA': 'A', 'CYS': 'C', 'ASP': 'D', 'GLU': 'E', 'PHE': 'F',
+    'GLY': 'G', 'HIS': 'H', 'ILE': 'I', 'LYS': 'K', 'LEU': 'L',
+    'MET': 'M', 'ASN': 'N', 'PRO': 'P', 'GLN': 'Q', 'ARG': 'R',
+    'SER': 'S', 'THR': 'T', 'VAL': 'V', 'TRP': 'W', 'TYR': 'Y',
+    'MSE': 'M',
+}
 
+
+WATER_NAMES = {"HOH", "WAT", "DOD", "H2O"}
+
+COMMON_IONS = {"NA", "CL", "K", "MG", "ZN", "CA", "FE", "CU", "MN", "SO4", "PO4", "EDTA"}
+# Iones monoatómicos que los campos de fuerza AMBER de GROMACS/OpenMM reconocen sin .itp propio
+AMBER_IONS = {"NA", "CL", "K", "MG", "ZN", "CA", "FE", "CU", "MN"}
+
+
+# ==============================================================================
+# SECCION 0.3  UTILIDADES COMUNES A VARIAS PESTAÑAS
+# ==============================================================================
+def showmol(view, height=500, width=500):
+    """Dibuja un visor py3Dmol dentro de un iframe de Streamlit.
+
+    Sustituye a stmol.showmol(), que era un envoltorio de una sola línea sobre
+    st.components.v1.html (obsoleto desde Streamlit 1.56) y arrastraba como
+    dependencias ipywidgets e ipython_genutils.
+    """
+    st.iframe(view._make_html(), width=width, height=height)
+
+
+def is_water(res):
+    return res.get_id()[0] == 'W' or res.get_resname().strip() in WATER_NAMES
+
+
+def is_amino_acid(res):
+    return res.get_resname().strip() in AA_3TO1 and not is_water(res)
+
+
+def is_ion(res):
+    return res.get_resname().strip() in COMMON_IONS and not is_amino_acid(res)
+
+
+def is_ligand(res, cofactors=()):
+    resname = res.get_resname().strip()
+    if resname in cofactors:
+        return False
+    return (not is_water(res)) and (not is_ion(res)) and (not is_amino_acid(res)) \
+        and res.get_id()[0].startswith('H_')
+
+
+def get_structure_heterogens(pdb_text):
+    """Escanea el PDB y devuelve una lista ordenada de nombres de residuos no estándar (HETATM que no son agua)."""
+    structure = PDB.PDBParser(QUIET=True).get_structure("het", io.StringIO(pdb_text))
+    hets = set()
+    for model in structure:
+        for chain in model:
+            for res in chain:
+                if not is_water(res) and not is_amino_acid(res):
+                    hets.add(res.get_resname().strip())
+    return sorted(list(hets))
+
+
+@st.cache_data(show_spinner=False)
+def extract_single_ligand(pdb_text, resname, resnum, chain_id):
+    """PDB con un único ligando (residuo concreto)."""
+    structure = PDB.PDBParser(QUIET=True).get_structure("l", io.StringIO(pdb_text))
+    model = next(iter(structure))
+
+    class Sel(PDB.Select):
+        def accept_model(self, m):
+            return m.id == model.id
+
+        def accept_chain(self, c):
+            return c.id == chain_id
+
+        def accept_residue(self, r):
+            return is_ligand(r) and r.get_resname().strip() == resname and r.get_id()[1] == resnum
+
+    buf = io.StringIO()
+    w = PDB.PDBIO()
+    w.set_structure(structure)
+    w.save(buf, Sel())
+    return buf.getvalue()
+
+
+def pdb_coords(pdb_str):
+    """Coordenadas de átomos pesados de un bloque PDB."""
+    pts = []
+    for l in pdb_str.splitlines():
+        if l.startswith(("ATOM", "HETATM")):
+            el = (l[76:78].strip() or l[12:16].strip()[:1]).upper()
+            if el != "H":
+                pts.append((float(l[30:38]), float(l[38:46]), float(l[46:54])))
+    return pts
+
+
+def heavy_atoms(mol):
+    """Molécula sin H. Con sanitización (recalcula los H implícitos de los aromáticos); si falla, sin ella."""
+    try:
+        return Chem.RemoveHs(mol)
+    except Exception:
+        h = Chem.RemoveHs(mol, sanitize=False)
+        h.UpdatePropertyCache(strict=False)
+        return h
+
+
+def safe_name(text, default="lig"):
+    t = re.sub(r"[^A-Za-z0-9_.-]", "_", (text or "").strip())[:40].strip("._")
+    return t or default
+
+
+def zip_files(files):
+    """{nombre: texto} -> bytes de un ZIP."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for fname, content in files.items():
+            z.writestr(fname, content)
+    return buf.getvalue()
+
+
+def zip_bytes(files):
+    """{ruta: str|bytes} -> ZIP en memoria."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for fname, content in files.items():
+            if fname.endswith(".sh"):
+                zi = zipfile.ZipInfo(fname)
+                zi.external_attr = 0o755 << 16
+                z.writestr(zi, content)
+            else:
+                z.writestr(fname, content)
+    return buf.getvalue()
+
+
+def make_colab_notebook(cells_spec):
+    """
+    Construye un Jupyter Notebook (.ipynb, nbformat 4.5) válido para Google Colab
+    a partir de una lista de tuplas (tipo, codigo_o_markdown), donde tipo es 'code' o 'markdown'.
+    """
+    cells = []
+    for idx, (ctype, text) in enumerate(cells_spec):
+        lines = [line + "\n" for line in text.rstrip("\n").splitlines()]
+        if lines:
+            lines[-1] = lines[-1].rstrip("\n")
+        cell = {
+            "cell_type": ctype,
+            "id": f"biodock_{idx:03d}",
+            "metadata": {},
+            "source": lines,
+        }
+        if ctype == "code":
+            cell["execution_count"] = None
+            cell["outputs"] = []
+        cells.append(cell)
+
+    nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "colab": {
+                "provenance": [],
+                "gpuType": "T4"
+            },
+            "kernelspec": {
+                "name": "python3",
+                "display_name": "Python 3"
+            },
+            "language_info": {
+                "name": "python"
+            }
+        },
+        "cells": cells
+    }
+    return json.dumps(nb, indent=2, ensure_ascii=False)
+
+
+# ==============================================================================
+# SECCION A  INTERACCIONES LIGANDO-PROTEINA (pestañas 1 y 4)
+# ==============================================================================
+INTER_COLORS = {
+    "Puente de hidrógeno": "#4d9bff",
+    "Contacto hidrofóbico": "#c8c8c8",
+    "Puente salino": "#ffd166",
+    "Apilamiento π": "#ff4fd8",
+    "Interacción π–catión": "#ff9f43",
+    "Enlace de halógeno": "#19e3c5",
+    "Puente de agua": "#7fd1ff",
+    "Coordinación metálica": "#c084fc",
+    "Contacto polar (aprox.)": "#4d9bff",
+    "Contacto hidrofóbico (aprox.)": "#c8c8c8",
+}
+
+
+INTER_EMOJI = {
+    "Puente de hidrógeno": "🔵", "Contacto hidrofóbico": "⚪", "Puente salino": "🟡",
+    "Apilamiento π": "🟣", "Interacción π–catión": "🟠", "Enlace de halógeno": "🟢",
+    "Puente de agua": "💧", "Coordinación metálica": "🟪",
+    "Contacto polar (aprox.)": "🔵", "Contacto hidrofóbico (aprox.)": "⚪",
+}
+
+
+TYPE_CODE = {
+    "Puente de hidrógeno": "HB", "Contacto hidrofóbico": "HP", "Puente salino": "SB",
+    "Apilamiento π": "πS", "Interacción π–catión": "πC", "Enlace de halógeno": "HX",
+    "Puente de agua": "WB", "Coordinación metálica": "MC",
+    "Contacto polar (aprox.)": "HB~", "Contacto hidrofóbico (aprox.)": "HP~",
+}
+
+
+_DASH = {
+    "Puente de hidrógeno": "7,4", "Contacto polar (aprox.)": "7,4",
+    "Contacto hidrofóbico": "2,4", "Contacto hidrofóbico (aprox.)": "2,4",
+    "Puente salino": "9,3", "Apilamiento π": "10,3,2,3", "Interacción π–catión": "10,3,2,3",
+    "Enlace de halógeno": "6,3", "Puente de agua": "3,3", "Coordinación metálica": "0",
+}
+
+
+_ANALYSIS_VERSION = 3   # súbelo si cambias la lógica de análisis: invalida la caché
+
+_PYBEL_PATCHED = False
+
+
+def _xyz(o):
+    """Coordenadas (x, y, z) de un átomo, anillo o grupo cargado de PLIP."""
+    for attr in ("coords", "center"):
+        v = getattr(o, attr, None)
+        if v is not None:
+            try:
+                return tuple(float(x) for x in v)
+            except TypeError:
+                pass
+    for attr in ("o", "x", "oxy", "m", "atom"):
+        sub = getattr(o, attr, None)
+        if sub is not None:
+            r = _xyz(sub)
+            if r:
+                return r
+    return None
+
+
+def _dist(a, b):
+    return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
+
+
+@st.cache_data(show_spinner=False)
+def build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id):
+    """Complejo para el análisis: proteína (cadenas elegidas) + aguas + iones + UN ligando (con CONECT)."""
+    selected = set(chains)
+    structure = PDB.PDBParser(QUIET=True).get_structure("c", io.StringIO(raw_pdb))
+    model = next(iter(structure))
+
+    def is_target(r):
+        return (is_ligand(r) and r.get_resname().strip() == resname
+                and r.get_id()[1] == resnum and r.get_parent().id == chain_id)
+
+    class Sel(PDB.Select):
+        def accept_model(self, m):
+            return m.id == model.id
+
+        def accept_chain(self, c):
+            return c.id in selected or c.id == chain_id
+
+        def accept_residue(self, r):
+            if is_target(r):
+                return True
+            if r.get_parent().id not in selected:
+                return False
+            return is_amino_acid(r) or is_water(r) or is_ion(r)
+
+    buf = io.StringIO()
+    w = PDB.PDBIO()
+    w.set_structure(structure)
+    w.save(buf, Sel(), preserve_atom_numbering=True)
+    allowed = selected | {chain_id}
+    # Los TER originales ocupan un nº de serie: hay que conservarlos para que los CONECT apunten bien
+    raw_ter = {int(l[6:11]): l for l in raw_pdb.splitlines()
+               if l.startswith("TER") and l[6:11].strip().isdigit() and len(l) > 21 and l[21] in allowed}
+    atom_lines, kept = [], set()
+    for l in buf.getvalue().splitlines():
+        if l.startswith(("ATOM", "HETATM")) and l[6:11].strip().isdigit():
+            atom_lines.append(l)
+            serial = int(l[6:11])
+            kept.add(serial)
+            if serial + 1 in raw_ter:
+                atom_lines.append(raw_ter[serial + 1])
+
+    # PLIP necesita los registros de conectividad originales (enlaces covalentes ligando–proteína, SS, etc.)
+    extra = []
+    for l in raw_pdb.splitlines():
+        if l.startswith("CONECT"):
+            nums = [int(l[i:i + 5]) for i in range(6, min(len(l), 31), 5) if l[i:i + 5].strip().isdigit()]
+            if nums and all(n in kept for n in nums):
+                extra.append(l)
+        elif l.startswith("LINK") and len(l) > 51 and l[21] in allowed and l[51] in allowed:
+            extra.append(l)
+        elif l.startswith("SSBOND") and len(l) > 29 and l[15] in allowed and l[29] in allowed:
+            extra.append(l)
+    header = [l for l in raw_pdb.splitlines() if l.startswith("HEADER")][:1]
+    order = {"HEADER": 0, "LINK": 1, "SSBOND": 1}
+    extra.sort(key=lambda l: order.get(l.split()[0], 2))
+    head_ext = [l for l in extra if not l.startswith("CONECT")]
+    conect = [l for l in extra if l.startswith("CONECT")]
+    return "\n".join(header + head_ext + atom_lines + conect + ["END"]) + "\n"
+
+
+def _patch_pybel_for_plip():
+    """PLIP pide la InChIKey del ligando solo para sus informes. Algunas instalaciones de
+    Open Babel no incluyen el formato InChI y PLIP se detiene; aquí ese paso se vuelve opcional."""
+    global _PYBEL_PATCHED
+    if _PYBEL_PATCHED:
+        return
+    original_write = pybel.Molecule.write
+
+    def safe_write(self, format="smi", filename=None, overwrite=False, opt=None):
+        if format in ("inchikey", "inchi"):
+            try:
+                return original_write(self, format, filename, overwrite, opt)
+            except Exception:
+                return ""
+        return original_write(self, format, filename, overwrite, opt)
+
+    pybel.Molecule.write = safe_write
+    _PYBEL_PATCHED = True
+
+
+def _plip_interactions(complex_pdb, key):
+    _patch_pybel_for_plip()
+    from plip.structure.preparation import PDBComplex
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "complex.pdb")
+        with open(path, "w") as f:
+            f.write(complex_pdb)
+        mol = PDBComplex()
+        mol.load_pdb(path)
+        mol.analyze()
+    sets = mol.interaction_sets
+    iset = sets.get(key) or (next(iter(sets.values())) if sets else None)
+    if iset is None:
+        return []
+
+    items = []
+
+    def add(tipo, i, segs, label, dist=None, lig=None):
+        segs = [(a, b) for a, b in segs if a and b]
+        if not segs:
+            return
+        d = float(dist) if dist is not None else _dist(*segs[0])
+        items.append({"tipo": tipo, "resname": str(i.restype), "resnum": int(i.resnr),
+                      "chain": str(i.reschain), "dist": round(d, 2),
+                      "segs": segs, "lig": lig or segs[0][1],
+                      "label": label or tuple((segs[0][0][k] + segs[0][1][k]) / 2 for k in range(3))})
+
+    for i in iset.hbonds_pdon:       # proteína = dador, ligando = aceptor
+        add("Puente de hidrógeno", i, [(_xyz(i.d), _xyz(i.a))], _xyz(i.d),
+            getattr(i, "distance_ad", None), _xyz(i.a))
+    for i in iset.hbonds_ldon:       # proteína = aceptor, ligando = dador
+        add("Puente de hidrógeno", i, [(_xyz(i.d), _xyz(i.a))], _xyz(i.a),
+            getattr(i, "distance_ad", None), _xyz(i.d))
+    for i in iset.hydrophobic_contacts:
+        add("Contacto hidrofóbico", i, [(_xyz(i.bsatom), _xyz(i.ligatom))], _xyz(i.bsatom),
+            i.distance, _xyz(i.ligatom))
+    for i in list(iset.saltbridge_lneg) + list(iset.saltbridge_pneg):
+        pos, neg = _xyz(i.positive), _xyz(i.negative)
+        add("Puente salino", i, [(pos, neg)], pos if i.protispos else neg, i.distance,
+            neg if i.protispos else pos)
+    for i in iset.pistacking:
+        add("Apilamiento π", i, [(_xyz(i.proteinring), _xyz(i.ligandring))], _xyz(i.proteinring),
+            i.distance, _xyz(i.ligandring))
+    for i in list(iset.pication_laro) + list(iset.pication_paro):
+        ring, chg = _xyz(i.ring), _xyz(i.charge)
+        add("Interacción π–catión", i, [(ring, chg)], chg if i.protcharged else ring, i.distance,
+            ring if i.protcharged else chg)
+    for i in iset.halogen_bonds:
+        add("Enlace de halógeno", i, [(_xyz(i.don), _xyz(i.acc))], _xyz(i.acc), i.distance, _xyz(i.don))
+    for i in iset.water_bridges:
+        d, a, w = _xyz(i.d), _xyz(i.a), _xyz(i.water)
+        add("Puente de agua", i, [(d, w), (w, a)], d if i.protisdon else a,
+            getattr(i, "distance_aw", None), a if i.protisdon else d)
+    for i in iset.metal_complexes:
+        add("Coordinación metálica", i, [(_xyz(i.metal), _xyz(i.target))], None, i.distance, _xyz(i.target))
+    return items
+
+
+def _geometric_interactions(complex_pdb, resname, resnum, chain_id):
+    """Respaldo sin PLIP: contactos polares (N/O ≤ 3.5 Å) e hidrofóbicos (C–C ≤ 4.0 Å). Aproximado."""
+    structure = PDB.PDBParser(QUIET=True).get_structure("c", io.StringIO(complex_pdb))
+    model = next(iter(structure))
+    lig_atoms, prot_atoms = [], []
+    for ch in model:
+        for r in ch:
+            if is_ligand(r) and r.get_resname().strip() == resname and r.get_id()[1] == resnum and ch.id == chain_id:
+                lig_atoms += [a for a in r if a.element != "H"]
+            elif is_amino_acid(r):
+                prot_atoms += [(a, r, ch.id) for a in r if a.element != "H"]
+    if not lig_atoms or not prot_atoms:
+        return []
+    ns = PDB.NeighborSearch([a for a, _, _ in prot_atoms])
+    info = {id(a): (r, c) for a, r, c in prot_atoms}
+    items, seen_hphob = [], set()
+    for la in lig_atoms:
+        for pa in ns.search(la.coord, 4.0):
+            d = float(la - pa)
+            r, c = info[id(pa)]
+            el_l, el_p = la.element, pa.element
+            if el_l in ("N", "O") and el_p in ("N", "O") and d <= 3.5:
+                tipo = "Contacto polar (aprox.)"
+            elif el_l == "C" and el_p == "C" and d <= 4.0 and id(pa) not in seen_hphob:
+                tipo = "Contacto hidrofóbico (aprox.)"
+                seen_hphob.add(id(pa))
+            else:
+                continue
+            p1, p2 = tuple(float(x) for x in pa.coord), tuple(float(x) for x in la.coord)
+            items.append({"tipo": tipo, "resname": r.get_resname().strip(), "resnum": int(r.get_id()[1]),
+                          "chain": c, "dist": round(d, 2), "segs": [(p1, p2)], "label": p1, "lig": p2})
+    return items
+
+
+@st.cache_data(show_spinner=False)
+def _plip_cached(raw_pdb, chains, resname, resnum, chain_id, _version=_ANALYSIS_VERSION):
+    """Solo se cachean los éxitos: si PLIP lanza una excepción, Streamlit no guarda nada."""
+    cpx = build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id)
+    return _plip_interactions(cpx, f"{resname}:{chain_id}:{resnum}")
+
+
+@st.cache_data(show_spinner=False)
+def _geometric_cached(raw_pdb, chains, resname, resnum, chain_id, _version=_ANALYSIS_VERSION):
+    cpx = build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id)
+    return _geometric_interactions(cpx, resname, resnum, chain_id)
+
+
+def analyze_interactions(raw_pdb, chains, resname, resnum, chain_id):
+    """Devuelve (interacciones, método, aviso). Sin caché propia: los errores nunca se memorizan."""
+    if HAS_PLIP:
+        try:
+            return _plip_cached(raw_pdb, chains, resname, resnum, chain_id), "PLIP", ""
+        except Exception as e:
+            fallback_msg = (f"PLIP falló ({type(e).__name__}: {str(e)[:120]}); "
+                            "se usa el análisis geométrico aproximado.")
+    else:
+        fallback_msg = "PLIP no está instalado (`pip install plip`); se usa el análisis geométrico aproximado."
+    try:
+        return (_geometric_cached(raw_pdb, chains, resname, resnum, chain_id),
+                "Geométrico (aproximado)", fallback_msg)
+    except Exception as e:
+        return [], "", f"No se pudieron calcular las interacciones: {e}"
+
+
+def draw_interactions(view, prot_idx, items, labels):
+    """Líneas discontinuas por interacción, residuos implicados en sticks y etiquetas."""
+    for it in items:
+        col = INTER_COLORS.get(it["tipo"], "#ffffff")
+        for p1, p2 in it["segs"]:
+            view.addCylinder({
+                'start': {'x': p1[0], 'y': p1[1], 'z': p1[2]},
+                'end': {'x': p2[0], 'y': p2[1], 'z': p2[2]},
+                'radius': 0.06, 'color': col, 'dashed': True,
+                'dashLength': 0.25, 'gapLength': 0.15, 'fromCap': 1, 'toCap': 1,
+            })
+
+    residues = {}
+    for it in items:
+        residues.setdefault((it["chain"], it["resnum"]), it)
+    if prot_idx is not None:
+        by_chain = {}
+        for (ch, num) in residues:
+            by_chain.setdefault(ch, []).append(num)
+        for ch, nums in by_chain.items():
+            view.addStyle({'model': prot_idx, 'chain': ch, 'resi': sorted(nums)},
+                          {'stick': {'colorscheme': 'cyanCarbon', 'radius': 0.18}})
+    if labels:
+        for (ch, num), it in residues.items():
+            x, y, z = it["label"]
+            view.addLabel(f"{it['resname']}{num}",
+                          {'position': {'x': x, 'y': y, 'z': z}, 'fontSize': 12, 'fontColor': 'white',
+                           'backgroundColor': '#000000', 'backgroundOpacity': 0.55,
+                           'borderThickness': 0, 'inFront': True, 'showBackground': True})
+
+
+def _res_color(resname):
+    for resns, col in PROPERTY_GROUPS:
+        if resname in resns:
+            return col
+    return "#9aa0aa"
+
+
+def ligand_mol_for_map(lig_pdb, smiles=""):
+    """Molécula RDKit del ligando (con órdenes de enlace si el SMILES encaja) y coordenadas 3D."""
+    mol = None
+    if smiles and smiles.strip():
+        try:
+            raw = Chem.MolFromPDBBlock(lig_pdb, sanitize=False, removeHs=True)
+            mol = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles.strip()), raw)
+        except Exception:
+            mol = None
+    if mol is None:
+        mol = Chem.MolFromPDBBlock(lig_pdb, sanitize=False, removeHs=True)
+        if mol is not None:
+            try:
+                mol.UpdatePropertyCache(strict=False)
+                Chem.SanitizeMol(mol, catchErrors=True)
+            except Exception:
+                pass
+    return mol
+
+
+def interaction_map_svg(mol, items, title="", dark=True, width=900, height=720):
+    """Diagrama 2D estilo LigPlot: ligando dibujado con RDKit y residuos en corona con líneas por tipo."""
+    from rdkit.Chem import rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    heavy = heavy_atoms(mol)
+    if heavy.GetNumConformers() == 0:
+        raise ValueError("El ligando no tiene coordenadas 3D.")
+    conf = heavy.GetConformer()
+    n = heavy.GetNumAtoms()
+    pos3d = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z)
+             for i in range(n)]
+
+    m2 = Chem.Mol(heavy)
+    try:
+        m2.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(m2)
+    except Exception:
+        pass
+    rdDepictor.Compute2DCoords(m2)
+
+    d = rdMolDraw2D.MolDraw2DSVG(width, height)
+    d.drawOptions().padding = 0.30
+    if dark:
+        try:
+            rdMolDraw2D.SetDarkMode(d)
+        except Exception:
+            try:
+                d.drawOptions().setBackgroundColour((0, 0, 0, 1))
+            except Exception:
+                pass
+    d.DrawMolecule(m2)
+    px = []
+    for i in range(n):
+        pt = d.GetDrawCoords(i)
+        px.append((pt.x, pt.y))
+    d.FinishDrawing()
+    svg = d.GetDrawingText().replace("encoding='iso-8859-1'", "encoding='UTF-8'")
+
+    fg = "#e8eaed" if dark else "#111111"
+    bg_text = "#000000" if dark else "#ffffff"
+    cx_l = sum(x for x, _ in px) / n
+    cy_l = sum(y for _, y in px) / n
+
+    def nearest(pt):
+        return min(range(n), key=lambda k: sum((pt[a] - pos3d[k][a]) ** 2 for a in range(3)))
+
+    nodes = {}
+    for it in items:
+        key = (it["chain"], it["resnum"], it["resname"])
+        nodes.setdefault(key, {"edges": []})["edges"].append((it["tipo"], nearest(it["lig"]), it["dist"]))
+
+    for key, nd in nodes.items():
+        mx = sum(px[a][0] for _, a, _ in nd["edges"]) / len(nd["edges"])
+        my = sum(px[a][1] for _, a, _ in nd["edges"]) / len(nd["edges"])
+        nd["ang"] = math.atan2(my - cy_l, mx - cx_l)
+
+    keys = sorted(nodes, key=lambda k: nodes[k]["ang"])
+    N = len(keys)
+    angs = [nodes[k]["ang"] for k in keys]
+    if N > 1:
+        gmin = min(0.42, 2 * math.pi / N * 0.9)
+        for _ in range(300):
+            for i in range(N):
+                j = (i + 1) % N
+                gap = angs[j] - angs[i] if j != 0 else angs[0] + 2 * math.pi - angs[-1]
+                if gap < gmin:
+                    delta = (gmin - gap) / 2
+                    angs[i] -= delta
+                    angs[j] += delta
+
+    W2, H2 = width / 2, height / 2
+    rx, ry = width / 2 - 70, height / 2 - 52
+    bw, bh = 98, 34
+    multi_chain = len({k[0] for k in keys}) > 1
+    out = ['<g font-family="Helvetica, Arial, sans-serif">']
+    present = []
+    labels_svg = []
+    nodes_svg = []
+
+    for ang, key in zip(angs, keys):
+        ncx, ncy = W2 + rx * math.cos(ang), H2 + ry * math.sin(ang)
+        color = _res_color(key[2])
+        for e_i, (tipo, a, dist) in enumerate(nodes[key]["edges"]):
+            if tipo not in present:
+                present.append(tipo)
+            ax, ay = px[a]
+            vx, vy = ncx - ax, ncy - ay
+            sx = (bw / 2) / abs(vx) if abs(vx) > 1e-6 else float("inf")
+            sy = (bh / 2) / abs(vy) if abs(vy) > 1e-6 else float("inf")
+            sc = min(sx, sy, 1.0)
+            ex, ey = ncx - vx * sc, ncy - vy * sc
+            lc = INTER_COLORS.get(tipo, "#ffffff")
+            dash = _DASH.get(tipo, "6,4")
+            out.append(f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
+                       f'stroke="{lc}" stroke-width="2.2" stroke-dasharray="{dash}" stroke-linecap="round"/>')
+            t = 0.42 + 0.12 * e_i
+            lx, ly = ax + (ex - ax) * t, ay + (ey - ay) * t
+            labels_svg.append(   # halo (trazo) + texto: se ve igual en navegadores y en visores SVG simples
+                f'<text x="{lx:.1f}" y="{ly - 4:.1f}" font-size="11" fill="{bg_text}" stroke="{bg_text}" '
+                f'stroke-width="3.5" text-anchor="middle">{dist:.2f}</text>'
+                f'<text x="{lx:.1f}" y="{ly - 4:.1f}" font-size="11" fill="{lc}" text-anchor="middle">'
+                f'{dist:.2f}</text>')
+        label = f"{key[2]}{key[1]}" + (f" ({key[0]})" if multi_chain else "")
+        nodes_svg.append(
+            f'<rect x="{ncx - bw / 2:.1f}" y="{ncy - bh / 2:.1f}" width="{bw}" height="{bh}" rx="9" '
+            f'fill="{color}" fill-opacity="0.22" stroke="{color}" stroke-width="2"/>'
+            f'<text x="{ncx:.1f}" y="{ncy + 5:.1f}" font-size="14" font-weight="bold" fill="{fg}" '
+            f'text-anchor="middle">{html_lib.escape(label)}</text>')
+
+    out += nodes_svg + labels_svg
+
+    # Título y leyenda
+    if title:
+        out.append(f'<text x="14" y="24" font-size="16" font-weight="bold" fill="{fg}">'
+                   f'{html_lib.escape(title)}</text>')
+    y0 = height - 14 - 18 * (len(present) - 1)
+    for k, tipo in enumerate(present):
+        yy = y0 + 18 * k
+        lc = INTER_COLORS.get(tipo, "#ffffff")
+        out.append(f'<line x1="14" y1="{yy - 4}" x2="48" y2="{yy - 4}" stroke="{lc}" stroke-width="2.2" '
+                   f'stroke-dasharray="{_DASH.get(tipo, "6,4")}"/>'
+                   f'<text x="56" y="{yy}" font-size="12" fill="{fg}">{html_lib.escape(tipo)}</text>')
+    leg = [("Hidrofóbico", "#ff9f43"), ("Polar", "#19e3c5"), ("Básico (+)", "#4d7cff"), ("Ácido (−)", "#ff4b5c")]
+    for k, (txt, col) in enumerate(leg):
+        yy = height - 14 - 18 * (len(leg) - 1 - k)
+        out.append(f'<rect x="{width - 130}" y="{yy - 11}" width="14" height="14" rx="3" fill="{col}" '
+                   f'fill-opacity="0.35" stroke="{col}"/><text x="{width - 110}" y="{yy}" font-size="12" '
+                   f'fill="{fg}">{txt}</text>')
+    out.append("</g>")
+    return svg.replace("</svg>", "".join(out) + "</svg>")
+
+
+def svg_img_html(svg, max_width="100%"):
+    b64 = base64.b64encode(svg.encode("utf-8")).decode()
+    return f'<img src="data:image/svg+xml;base64,{b64}" style="width:{max_width};border-radius:12px;border:1px solid #1e2430">'
+
+
+def ensure_smiles(pdb_name, lig_label, resname):
+    """SMILES del ligando cristalográfico (RCSB), guardado en sesión; sin red queda vacío."""
+    k = f"smiles_{pdb_name}_{lig_label}"
+    if k not in st.session_state or st.session_state[k] is None:
+        st.session_state[k] = fetch_ligand_smiles(resname) or ""
+    return st.session_state[k]
+
+
+def fetch_ligand_smiles(resname):
+    """SMILES de referencia del ligando (Chemical Component Dictionary de RCSB)."""
+    url = f"https://data.rcsb.org/rest/v1/core/chemcomp/{resname.strip().upper()}"
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode('utf-8'))
+    except Exception:
+        return ""
+    d = data.get("rcsb_chem_comp_descriptor") or {}
+    smi = d.get("smiles_stereo") or d.get("smiles")
+    if not smi:
+        for x in data.get("pdbx_chem_comp_descriptor") or []:
+            if "SMILES" in str(x.get("type", "")):
+                smi = x.get("descriptor")
+                break
+    return smi or ""
+
+
+def Counter_types(items):
+    """{código: nº} por tipo de interacción, para la tabla resumen."""
+    out = {}
+    for it in items:
+        c = TYPE_CODE.get(it["tipo"], "?")
+        out[c] = out.get(c, 0) + 1
+    return out
+
+
+def interaction_matrix(per_pose):
+    """per_pose: [(etiqueta, items)] -> filas residuo × pose con códigos de interacción."""
+    rows = {}
+    for label, items in per_pose:
+        for it in items:
+            k = (it["chain"], it["resnum"], it["resname"])
+            rows.setdefault(k, {}).setdefault(label, set()).add(TYPE_CODE.get(it["tipo"], "?"))
+    table = []
+    for (ch, num, rn), d in rows.items():
+        row = {"Residuo": f"{rn}{num}", "Cadena": ch, "Nº poses": len(d)}
+        for label, _ in per_pose:
+            row[label] = ", ".join(sorted(d.get(label, [])))
+        table.append((num, row))
+    table.sort(key=lambda t: (-t[1]["Nº poses"], t[0]))
+    return [r for _, r in table]
+
+
+# ==============================================================================
+# SECCION B  EXPORTACION VISUAL: PNG, ChimeraX y PyMOL (pestañas 1 y 4)
+# ==============================================================================
+_PLIP_PSE_SCRIPT = r"""
+import sys, os
+outdir, path, key = sys.argv[1], sys.argv[2], sys.argv[3]
+from openbabel import pybel
+_orig = pybel.Molecule.write
+def _safe(self, format="smi", filename=None, overwrite=False, opt=None):
+    if format in ("inchikey", "inchi"):
+        try:
+            return _orig(self, format, filename, overwrite, opt)
+        except Exception:
+            return ""
+    return _orig(self, format, filename, overwrite, opt)
+pybel.Molecule.write = _safe
+from plip.basic import config
+config.PYMOL = True
+config.SILENT = True
+config.OUTPATH = outdir.rstrip("/") + "/"
+config.BASEPATH = config.OUTPATH
+from plip.structure.preparation import PDBComplex
+from plip.basic.remote import VisualizerData
+from plip.visualization.visualize import visualize_in_pymol
+mol = PDBComplex()
+mol.output_path = outdir
+mol.load_pdb(path)
+mol.analyze()
+done = 0
+for site in sorted(mol.interaction_sets):
+    if site == key and len(mol.interaction_sets[site].interacting_res) > 0:
+        visualize_in_pymol(VisualizerData(mol, site))
+        done += 1
+print("PSE_DONE", done)
+"""
+
+
+_PYMOL_CHECK = {}
+
+
+def build_pml(items, lig_sel, complex_name="complejo.pdb", session_name="interacciones.pse"):
+    """Script de PyMOL que reproduce la visualización (respaldo cuando PyMOL no está instalado)."""
+    py_colors = {"Puente de hidrógeno": "marine", "Contacto hidrofóbico": "gray70", "Puente salino": "yellow",
+                 "Apilamiento π": "magenta", "Interacción π–catión": "orange", "Enlace de halógeno": "cyan",
+                 "Puente de agua": "lightblue", "Coordinación metálica": "violet",
+                 "Contacto polar (aprox.)": "marine", "Contacto hidrofóbico (aprox.)": "gray70"}
+    lines = [f"load {complex_name}, complejo", "hide everything", "bg_color black",
+             "show cartoon, polymer", "color gray70, polymer", f"select ligando, {lig_sel}",
+             "show sticks, ligando", "util.cbag ligando", "set stick_radius, 0.2, ligando"]
+    resi_sel = sorted({(it["chain"], it["resnum"]) for it in items})
+    if resi_sel:
+        parts = [f"(chain {c} and resi {n})" for c, n in resi_sel]
+        lines += [f"select sitio, polymer and ({' or '.join(parts)})", "show sticks, sitio",
+                  "util.cbac sitio", "label sitio and name CA, resn+resi"]
+    for k, it in enumerate(items):
+        col = py_colors.get(it["tipo"], "white")
+        gname = {"Puente de hidrógeno": "HBonds", "Contacto hidrofóbico": "Hydrophobic",
+                 "Puente salino": "SaltBridges", "Apilamiento π": "PiStacking",
+                 "Interacción π–catión": "PiCation", "Enlace de halógeno": "HalogenBonds",
+                 "Puente de agua": "WaterBridges", "Coordinación metálica": "MetalComplexes",
+                 "Contacto polar (aprox.)": "PolarContacts",
+                 "Contacto hidrofóbico (aprox.)": "HydrophobicApprox"}.get(it["tipo"], "Interactions")
+        for j, (p1, p2) in enumerate(it["segs"]):
+            a, b = f"ps_{k}_{j}a", f"ps_{k}_{j}b"
+            lines += [f"pseudoatom {a}, pos=[{p1[0]:.3f},{p1[1]:.3f},{p1[2]:.3f}]",
+                      f"pseudoatom {b}, pos=[{p2[0]:.3f},{p2[1]:.3f},{p2[2]:.3f}]",
+                      f"distance {gname}, {a}, {b}", f"color {col}, {gname}",
+                      f"set dash_color, {col}, {gname}", f"hide everything, {a} or {b}"]
+    lines += ["set dash_gap, 0.3", "set dash_radius, 0.07", "set label_color, white", "set label_size, 14",
+              "zoom ligando, 8", f"save {session_name}"]
+    return "\n".join(lines) + "\n"
+
+
+def build_chimerax_cxc(items, lig_sel_cxc, complex_name="complejo.pdb"):
+    """Script de comandos para UCSF ChimeraX (.cxc) que reproduce el complejo y las interacciones."""
+    cx_colors = {
+        "Puente de hidrógeno": "#4d9bff",
+        "Contacto hidrofóbico": "#c8c8c8",
+        "Puente salino": "#ffd166",
+        "Apilamiento π": "#ff4fd8",
+        "Interacción π–catión": "#ff9f43",
+        "Enlace de halógeno": "#19e3c5",
+        "Puente de agua": "#7fd1ff",
+        "Coordinación metálica": "#c084fc",
+        "Contacto polar (aprox.)": "#4d9bff",
+        "Contacto hidrofóbico (aprox.)": "#c8c8c8",
+    }
+    lines = [
+        f"open {complex_name}",
+        "hide atoms",
+        "cartoon",
+        "color protein #b8bcc6 cartoons",
+        f"select {lig_sel_cxc}",
+        "show sel",
+        "style sel stick",
+        "color sel byhetero",
+        "size sel stickRadius 0.22",
+    ]
+    resi_sel = sorted({(it["chain"], it["resnum"]) for it in items})
+    if resi_sel:
+        parts = [f"/{c}:{n}" for c, n in resi_sel]
+        sel_str = " ".join(parts)
+        lines += [
+            f"select {sel_str}",
+            "show sel",
+            "style sel stick",
+            "color sel byhetero",
+            f"label ({sel_str}) & @CA text \"{{0.name}}{{0.number}}\" color white height 1.1",
+        ]
+    for k, it in enumerate(items):
+        col = cx_colors.get(it["tipo"], "#ffffff")
+        for j, (p1, p2) in enumerate(it["segs"]):
+            lines.append(
+                f"shape cylinder fromPoint {p1[0]:.3f},{p1[1]:.3f},{p1[2]:.3f} "
+                f"toPoint {p2[0]:.3f},{p2[1]:.3f},{p2[2]:.3f} radius 0.06 color {col} "
+                f"name inter_{k}_{j}"
+            )
+    lines += [
+        "select clear",
+        "set bgColor black",
+        "lighting soft",
+        "graphics silhouettes true width 1.5",
+        f"view {lig_sel_cxc}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_3d_png_capture_button(filename: str, button_label: str = "📷 Descargar imagen PNG", key_suffix: str = "v"):
+    """Botón HTML+JS que captura el canvas WebGL del visor 3D ACTIVO Y VISIBLE en la pestaña actual."""
+    safe_fn = filename.replace('"', '').replace("'", "")
+    html_code = f"""
+    <div style="display:flex;align-items:center;gap:10px;margin:4px 0 8px 0;">
+      <button id="btn_{key_suffix}" onclick="capture3D_{key_suffix}()"
+        style="background:#1e3a5f;color:white;border:none;border-radius:6px;padding:7px 14px;
+               font-size:13px;font-weight:600;cursor:pointer;font-family:sans-serif;
+               box-shadow:0 1px 3px rgba(0,0,0,0.2);">
+        {button_label}
+      </button>
+      <span id="msg_{key_suffix}" style="font-size:12px;color:#555;font-family:sans-serif;"></span>
+    </div>
+    <script>
+    function capture3D_{key_suffix}() {{
+      const msg = document.getElementById("msg_{key_suffix}");
+      try {{
+        const iframes = window.parent.document.querySelectorAll("iframe");
+        let targetCanvas = null;
+        for (const ifr of iframes) {{
+          try {{
+            // Ignorar iframes ocultos de otras pestañas de Streamlit
+            if (ifr.offsetParent === null) continue;
+            const rect = ifr.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 200) continue;
+
+            const win = ifr.contentWindow;
+            const cvs = win.document.querySelector("canvas");
+            if (cvs && cvs.width >= 600) {{
+              targetCanvas = cvs;
+              break;
+            }}
+          }} catch(e) {{}}
+        }}
+        if (!targetCanvas) {{
+          msg.textContent = "⚠️ No se detectó el visor 3D activo.";
+          return;
+        }}
+        const dataURL = targetCanvas.toDataURL("image/png");
+        const a = document.createElement("a");
+        a.href = dataURL;
+        a.download = "{safe_fn}";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        msg.textContent = "✅ Descargado: {safe_fn}";
+      }} catch (err) {{
+        msg.textContent = "❌ Error al capturar: " + err.message;
+      }}
+    }}
+    </script>
+    """
+    # st.iframe sustituye a st.components.v1.html (obsoleto desde Streamlit 1.56)
+    st.iframe(html_code, height=46)
+
+
+def pymol_module_status():
+    """(ok, mensaje): ¿se puede importar realmente el motor de PyMOL? (find_spec no basta: en Windows
+    el paquete puede estar instalado y fallar al cargar sus DLL)."""
+    if "r" in _PYMOL_CHECK:
+        return _PYMOL_CHECK["r"]
+    if importlib.util.find_spec("pymol") is None:
+        res = (False, "el módulo `pymol` no está instalado (`pip install pymol-open-source`).")
+    else:
+        try:
+            r = subprocess.run([sys.executable, "-c", "import pymol._cmd"], capture_output=True,
+                               text=True, timeout=90)
+            if r.returncode == 0:
+                res = (True, "")
+            else:
+                lines = (r.stderr or r.stdout).strip().splitlines()
+                err = lines[-1][:220] if lines else "error desconocido"
+                hint = ""
+                if "DLL" in err:
+                    hint = (" En Windows suele faltar «Microsoft Visual C++ Redistributable» (x64, 2015-2022) "
+                            "o hay una incompatibilidad con tu versión de Python; la vía más fiable es un entorno "
+                            "conda-forge (`conda install -c conda-forge pymol-open-source`).")
+                res = (False, f"el módulo `pymol` está instalado pero no carga ({err}).{hint}")
+        except Exception as e:
+            res = (False, f"no se pudo comprobar PyMOL ({str(e)[:120]}).")
+    _PYMOL_CHECK["r"] = res
+    return res
+
+
+def find_pymol_exe(custom=""):
+    """Ejecutable de PyMOL instalado (para crear el .pse con un script cuando el módulo Python no carga)."""
+    cands = []
+    if custom and custom.strip():
+        cands.append(custom.strip().strip('"'))
+    cands += ["pymol", "pymol.exe", "PyMOLWin.exe"]
+    if os.name == "nt":
+        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                     os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramData")):
+            if base:
+                cands += glob.glob(os.path.join(base, "PyMOL*", "PyMOLWin.exe"))
+                cands += glob.glob(os.path.join(base, "*", "PyMOL*", "PyMOLWin.exe"))
+    for c in cands:
+        path = c if os.path.isfile(c) else shutil.which(c)
+        if path:
+            return path
+    return None
+
+
+def pymol_ui(prefix):
+    """Estado de PyMOL en la interfaz; devuelve la ruta opcional del ejecutable."""
+    ok, msg = pymol_module_status()
+    if ok:
+        st.caption("PyMOL: ✅ módulo Python operativo (la sesión .pse la crea PLIP).")
+        return ""
+    st.caption("PyMOL: ⚠️ " + msg)
+    custom = st.text_input("Ruta del ejecutable de PyMOL (opcional)", key=f"{prefix}_pymol_exe",
+                           help="Si tienes PyMOL instalado (p. ej. PyMOLWin.exe), la app lo usa para crear el .pse "
+                                "a partir de un script con las interacciones (colores y estilo propios de la app).")
+    exe = find_pymol_exe(custom)
+    st.caption(f"Ejecutable de PyMOL: {exe}" if exe else
+               "No se encontró ningún ejecutable de PyMOL: se entregará un ZIP con el script .pml.")
+    return custom
+
+
+def export_pymol_session(complex_pdb, key, items, lig_sel, pymol_exe=""):
+    """(bytes, nombre, descripción). 1) .pse real de PLIP (módulo pymol); 2) .pse creado con el ejecutable de
+    PyMOL a partir de un script; 3) ZIP con complejo + .pml."""
+    notes = []
+    mod_ok, mod_msg = pymol_module_status()
+    if mod_ok and HAS_PLIP:
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, "complejo.pdb")
+                with open(path, "w") as f:
+                    f.write(complex_pdb)
+                proc = subprocess.run([sys.executable, "-c", _PLIP_PSE_SCRIPT, td, path, key],
+                                      capture_output=True, text=True, timeout=600, cwd=td)
+                pses = [f for f in os.listdir(td) if f.endswith(".pse")]
+                if proc.returncode == 0 and pses:
+                    with open(os.path.join(td, pses[0]), "rb") as f:
+                        return f.read(), pses[0], "Sesión de PyMOL generada por PLIP (.pse)."
+                notes.append("PLIP/PyMOL no pudo crear el .pse: " + (proc.stderr or proc.stdout).strip()[-150:])
+        except Exception as e:
+            notes.append(f"PLIP/PyMOL falló: {str(e)[:150]}")
+    elif not mod_ok:
+        notes.append(mod_msg[0].upper() + mod_msg[1:])
+
+    pml = build_pml(items, lig_sel)
+    exe = find_pymol_exe(pymol_exe)
+    if exe:
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with open(os.path.join(td, "complejo.pdb"), "w") as f:
+                    f.write(complex_pdb)
+                with open(os.path.join(td, "interacciones.pml"), "w") as f:
+                    f.write(pml)
+                subprocess.run([exe, "-cq", "interacciones.pml"], cwd=td, capture_output=True, text=True,
+                               timeout=300)
+                pse_path = os.path.join(td, "interacciones.pse")
+                if os.path.exists(pse_path):
+                    with open(pse_path, "rb") as f:
+                        return (f.read(), "interacciones.pse",
+                                " ".join(notes) + " Sesión creada con tu PyMOL a partir de un script con las "
+                                "interacciones de PLIP (colores y estilo propios de la app, no los de PLIP).")
+                notes.append("El ejecutable de PyMOL no generó el .pse.")
+        except Exception as e:
+            notes.append(f"Fallo al ejecutar PyMOL: {str(e)[:120]}")
+    elif mod_ok is False:
+        notes.append("No se encontró un ejecutable de PyMOL.")
+
+    zbytes = zip_files({"complejo.pdb": complex_pdb, "interacciones.pml": pml,
+                        "LEEME.txt": "Abre PyMOL en esta carpeta y ejecuta:  pymol interacciones.pml\n"
+                                     "Se crea interacciones.pse con el complejo y las interacciones.\n"})
+    return (zbytes, "interacciones_pymol.zip",
+            " ".join(notes) + " Se entrega un ZIP: ejecuta `pymol interacciones.pml` para obtener el .pse.")
+
+
+# ==============================================================================
+# SECCION 1  PESTAÑA 1 - VISOR 3D Y PREPARACION DE LA ESTRUCTURA
+# ==============================================================================
 def extract_molecule_name(pdb_text, default_code="PROTEIN"):
     """
     Busca en el texto del PDB las líneas COMPND y extrae el valor del campo MOLECULE.
@@ -74,76 +1110,6 @@ def extract_molecule_name(pdb_text, default_code="PROTEIN"):
         return match.group(1).strip().strip('"\'')
     
     return default_code.upper()
-
-
-def extract_rcsb_metadata(pdb_text):
-    """
-    Extrae metadatos detallados de los registros HEADER, TITLE, EXPDTA, JRNL, etc.
-    o estimaciones basadas en texto del PDB descargado de RCSB.
-    """
-    meta = {
-        "classification": "Desconocida",
-        "organism": "Desconocido",
-        "expression_system": "Desconocido",
-        "mutations": "Ninguna / No reportadas",
-        "method": "Desconocido",
-        "resolution": "No aplica / NMR o EM",
-        "is_membrane": False,
-        "membrane_clues": []
-    }
-    
-    if not pdb_text:
-        return meta
-
-    lines = pdb_text.splitlines()
-    
-    # Método de determinación y resolución
-    for line in lines:
-        if line.startswith("HEADER"):
-            meta["classification"] = line[10:50].strip()
-        elif line.startswith("EXPDTA"):
-            meta["method"] = line[6:].strip()
-        elif line.startswith("REMARK   2 RESOLUTION."):
-            res_match = re.search(r"([\d\.]+)\s+ANGSTROMS", line)
-            if res_match:
-                meta["resolution"] = f"{res_match.group(1)} Å"
-
-    full_text_upper = pdb_text.upper()
-    
-    # Búsqueda de organismo y sistema de expresión en registros SOURCE / COMPND
-    org_found, expr_found, mut_found = [], [], []
-    for line in lines:
-        if "ORGANISM_SCIENTIFIC:" in line:
-            org_found.append(line.split(":")[-1].strip().rstrip(";"))
-        if "EXPRESSION_SYSTEM:" in line:
-            expr_found.append(line.split(":")[-1].strip().rstrip(";"))
-        if "MUTATION:" in line or "MIP:" in line or "MUTAGENESIS" in line:
-            mut_found.append(line.strip())
-
-    if org_found:
-        meta["organism"] = ", ".join(set(org_found))
-    if expr_found:
-        meta["expression_system"] = ", ".join(set(expr_found))
-    if mut_found:
-        meta["mutations"] = " / ".join(set(mut_found[:3])) # Mostrar hasta 3
-
-    # Detección heurística de proteína de membrana
-    membrane_keywords = [
-        "MEMBRANE", "TRANSMEMBRANE", "G PROTEIN-COUPLED", "GPCR", "CHANNEL", 
-        "PUMP", "TRANSPORTER", "INTEGRAL MEMBRANE", "BETA BARREL", "RESPIRATORY CHAIN",
-        "PHOTOSYSTEM", "MITOCHONDRIAL", "UPTAKE", "EXCHANGER"
-    ]
-    
-    clues = []
-    for kw in membrane_keywords:
-        if kw in full_text_upper:
-            clues.append(kw)
-            
-    if clues or "ANTIMICROBIAL" in meta["classification"].upper():
-        meta["is_membrane"] = True
-        meta["membrane_clues"] = list(set(clues))[:4]
-
-    return meta
 
 
 def fetch_pdb_from_web(pdb_code):
@@ -162,81 +1128,6 @@ def fetch_pdb_from_web(pdb_code):
     except Exception as e:
         st.warning(f"Detalle técnico de conexión: {e}")
         return None
-
-
-# --- AUDITOR DE CONFIANZA IA (BOLTZ-2 / ALPHAFOLD 3) ---
-
-AF_CONF_COLORS = {
-    "very_high": "#0053D6",  # > 90 (Azul oscuro)
-    "confident": "#65CBF3",  # 70 - 90 (Azul claro)
-    "low": "#FFDB13",        # 50 - 70 (Amarillo)
-    "very_low": "#FF7D45",   # < 50 (Naranja)
-}
-
-
-def parse_ai_confidence_json(json_text):
-    """Extrae métricas de confianza de Boltz-2 (confidence_*.json) o AlphaFold 3 (summary_confidences_*.json)."""
-    data = json.loads(json_text)
-    out = {}
-    for k in ("ptm", "iptm", "complex_plddt", "ligand_iptm", "protein_iptm",
-              "ranking_score", "fraction_disordered", "complex_pde", "confidence_score"):
-        if k in data and data[k] is not None:
-            try:
-                out[k] = float(data[k])
-            except (TypeError, ValueError):
-                pass
-    if "chains_ptm" in data and isinstance(data["chains_ptm"], dict):
-        chains_map = {}
-        for cid, val in data["chains_ptm"].items():
-            try:
-                chains_map[str(cid)] = float(val)
-            except (TypeError, ValueError):
-                pass
-        out["chains_ptm"] = chains_map
-    return out
-
-
-def format_ic50_from_log10_um(log10_um):
-    """Convierte log10(IC50 en uM) de Boltz-2 a una cadena legible (nM, uM, mM)."""
-    ic50_um = 10.0 ** float(log10_um)
-    if ic50_um < 1e-3:
-        return f"{ic50_um * 1e6:.2f} pM"
-    if ic50_um < 1.0:
-        return f"{ic50_um * 1e3:.2f} nM"
-    if ic50_um < 1000.0:
-        return f"{ic50_um:.2f} µM"
-    return f"{ic50_um / 1000.0:.2f} mM"
-
-
-def parse_ai_affinity_json(json_text):
-    """Extrae métricas de afinidad de Boltz-2 (affinity_*.json) y estima ΔG e IC50."""
-    data = json.loads(json_text)
-    out = {}
-
-    if "affinity_probability_binary" in data and data["affinity_probability_binary"] is not None:
-        out["prob_binary"] = float(data["affinity_probability_binary"])
-
-    if "affinity_pred_value" in data and data["affinity_pred_value"] is not None:
-        val = float(data["affinity_pred_value"])
-        out["pred_value"] = val
-        out["dg_kcal"] = (6.0 - val) * 1.364
-        out["ic50_str"] = format_ic50_from_log10_um(val)
-
-    # Capturar predicciones individuales del ensamble (affinity_pred_value1, 2, ...)
-    sub_vals = []
-    sub_probs = []
-    for k in sorted(data.keys()):
-        if re.fullmatch(r"affinity_pred_value\d+", k) and data[k] is not None:
-            sub_vals.append((k, float(data[k])))
-        elif re.fullmatch(r"affinity_probability_binary\d+", k) and data[k] is not None:
-            sub_probs.append((k, float(data[k])))
-
-    if sub_vals:
-        out["ensemble_values"] = sub_vals
-    if sub_probs:
-        out["ensemble_probs"] = sub_probs
-
-    return out
 
 
 def normalize_resnames_map(
@@ -344,6 +1235,79 @@ def cif_to_clean_pdb_str(
     pdb_io.set_structure(structure)
     pdb_io.save(out_io)
     return out_io.getvalue(), raw_to_short, short_to_raw
+
+
+AF_CONF_COLORS = {
+    "very_high": "#0053D6",  # > 90 (Azul oscuro)
+    "confident": "#65CBF3",  # 70 - 90 (Azul claro)
+    "low": "#FFDB13",        # 50 - 70 (Amarillo)
+    "very_low": "#FF7D45",   # < 50 (Naranja)
+}
+
+
+def parse_ai_confidence_json(json_text):
+    """Extrae métricas de confianza de Boltz-2 (confidence_*.json) o AlphaFold 3 (summary_confidences_*.json)."""
+    data = json.loads(json_text)
+    out = {}
+    for k in ("ptm", "iptm", "complex_plddt", "ligand_iptm", "protein_iptm",
+              "ranking_score", "fraction_disordered", "complex_pde", "confidence_score"):
+        if k in data and data[k] is not None:
+            try:
+                out[k] = float(data[k])
+            except (TypeError, ValueError):
+                pass
+    if "chains_ptm" in data and isinstance(data["chains_ptm"], dict):
+        chains_map = {}
+        for cid, val in data["chains_ptm"].items():
+            try:
+                chains_map[str(cid)] = float(val)
+            except (TypeError, ValueError):
+                pass
+        out["chains_ptm"] = chains_map
+    return out
+
+
+def format_ic50_from_log10_um(log10_um):
+    """Convierte log10(IC50 en uM) de Boltz-2 a una cadena legible (nM, uM, mM)."""
+    ic50_um = 10.0 ** float(log10_um)
+    if ic50_um < 1e-3:
+        return f"{ic50_um * 1e6:.2f} pM"
+    if ic50_um < 1.0:
+        return f"{ic50_um * 1e3:.2f} nM"
+    if ic50_um < 1000.0:
+        return f"{ic50_um:.2f} µM"
+    return f"{ic50_um / 1000.0:.2f} mM"
+
+
+def parse_ai_affinity_json(json_text):
+    """Extrae métricas de afinidad de Boltz-2 (affinity_*.json) y estima ΔG e IC50."""
+    data = json.loads(json_text)
+    out = {}
+
+    if "affinity_probability_binary" in data and data["affinity_probability_binary"] is not None:
+        out["prob_binary"] = float(data["affinity_probability_binary"])
+
+    if "affinity_pred_value" in data and data["affinity_pred_value"] is not None:
+        val = float(data["affinity_pred_value"])
+        out["pred_value"] = val
+        out["dg_kcal"] = (6.0 - val) * 1.364
+        out["ic50_str"] = format_ic50_from_log10_um(val)
+
+    # Capturar predicciones individuales del ensamble (affinity_pred_value1, 2, ...)
+    sub_vals = []
+    sub_probs = []
+    for k in sorted(data.keys()):
+        if re.fullmatch(r"affinity_pred_value\d+", k) and data[k] is not None:
+            sub_vals.append((k, float(data[k])))
+        elif re.fullmatch(r"affinity_probability_binary\d+", k) and data[k] is not None:
+            sub_probs.append((k, float(data[k])))
+
+    if sub_vals:
+        out["ensemble_values"] = sub_vals
+    if sub_probs:
+        out["ensemble_probs"] = sub_probs
+
+    return out
 
 
 def detect_is_plddt(raw_text: str, pdb_text: str = "") -> bool:
@@ -689,40 +1653,6 @@ def build_af_confidence_view(pdb_str, show_ligand=True, spin=False):
     return view
 
 
-def get_structure_heterogens(pdb_text):
-    """Escanea el PDB y devuelve una lista ordenada de nombres de residuos no estándar (HETATM que no son agua)."""
-    structure = PDB.PDBParser(QUIET=True).get_structure("het", io.StringIO(pdb_text))
-    hets = set()
-    for model in structure:
-        for chain in model:
-            for res in chain:
-                if not is_water(res) and not is_amino_acid(res):
-                    hets.add(res.get_resname().strip())
-    return sorted(list(hets))
-
-
-def is_water(res):
-    return res.get_id()[0] == 'W' or res.get_resname().strip() in WATER_NAMES
-
-
-def is_amino_acid(res):
-    return res.get_resname().strip() in AA_3TO1 and not is_water(res)
-
-
-def is_ion(res):
-    return res.get_resname().strip() in COMMON_IONS and not is_amino_acid(res)
-
-
-def is_ligand(res, cofactors=()):
-    resname = res.get_resname().strip()
-    if resname in cofactors:
-        return False
-    return (not is_water(res)) and (not is_ion(res)) and (not is_amino_acid(res)) \
-        and res.get_id()[0].startswith('H_')
-
-
-# --- ESTRUCTURA SECUNDARIA ---
-
 def parse_ss_records(raw_pdb):
     segments = []
     for line in raw_pdb.splitlines():
@@ -798,8 +1728,6 @@ def residue_ss(segments, chain_id, resnum):
     return 'C'
 
 
-# --- PROCESADO Y FILTRADO ---
-
 @st.cache_data(show_spinner=False)
 def get_chain_summary(pdb_text):
     """Devuelve {cadena: nº de aminoácidos} para todas las cadenas del primer modelo."""
@@ -842,10 +1770,8 @@ def process_pdb_structure(pdb_text, selected_chains, remove_water, remove_ions, 
             elif is_ion(res):
                 ion_count += 1
             
-            # Si el residuo está en la lista de retenidos, se queda en la proteína
-            if resname in retained_set:
-                pass
-            elif is_ligand(res, retained_set):
+            # is_ligand() ya descarta los residuos retenidos (cofactores que se quedan en la proteína)
+            if is_ligand(res, retained_set):
                 ligands.append((resname, res.get_id()[1], chain.id))
         if residues:
             chains_data[chain.id] = residues
@@ -905,37 +1831,6 @@ def process_pdb_structure(pdb_text, selected_chains, remove_water, remove_ions, 
     }
 
 
-def calculate_protein_properties(sequence_str):
-    if not sequence_str or len(sequence_str) < 3:
-        return None
-    try:
-        clean_seq = re.sub(r'[^ACDEFGHIKLMNPQRSTVWY]', 'A', sequence_str)
-        analyser = ProtParam.ProteinAnalysis(clean_seq)
-        return {
-            "length": len(clean_seq),
-            "mw_kDa": round(analyser.molecular_weight() / 1000.0, 2),
-            "pi": round(analyser.isoelectric_point(), 2),
-            "aromaticity": round(analyser.aromaticity() * 100, 1),
-            "instability": round(analyser.instability_index(), 1),
-        }
-    except Exception:
-        return None
-
-
-def format_chain_block(residues, width=60):
-    out = []
-    for i in range(0, len(residues), width):
-        part = residues[i:i + width]
-        seq = "".join(r[0] for r in part)
-        ss = "".join({'H': 'H', 'E': 'E'}.get(r[2], '-') for r in part)
-        out.append(f"{part[0][1]:>5}  {seq}  {part[-1][1]}")
-        out.append(f"       {ss}")
-        out.append("")
-    return "\n".join(out)
-
-
-# --- VISOR 3D ---
-
 STYLE_OPTIONS = [
     "Cartoon (flechas)",
     "Cartoon ovalado",
@@ -948,14 +1843,19 @@ STYLE_OPTIONS = [
     "Superficie + Cartoon",
 ]
 
+
 COLOR_OPTIONS = [
     "Arcoíris (N→C)", "Por cadena", "Estructura secundaria", "Propiedad del residuo",
     "Factor B", "Cian", "Blanco", "Naranja", "Magenta",
 ]
+
+
 SOLID_COLORS = {"Cian": "#19e3c5", "Blanco": "#f2f2f2", "Naranja": "#ff9f43", "Magenta": "#ff4fd8"}
 
 BACKBONE_ATOMS = ['N', 'CA', 'C', 'O']
+
 SS_COLORS = {'coil': '#6b7280', 'h': '#ff4b5c', 's': '#ffd166'}
+
 PROPERTY_GROUPS = [
     (['ALA', 'VAL', 'LEU', 'ILE', 'MET', 'PHE', 'TRP', 'PRO', 'MSE'], '#ff9f43'),  # hidrofóbicos
     (['SER', 'THR', 'ASN', 'GLN', 'CYS', 'TYR', 'GLY'], '#19e3c5'),                # polares
@@ -1108,62 +2008,251 @@ def build_3dmol_view(pdb_str, ligand_str, style_type, color_mode, show_protein, 
     return view
 
 
-
-# --- PREPARACIÓN PARA DOCKING (hidrógenos, cargas, SDF, PDBQT) ---
-
 @st.cache_data(show_spinner=False)
-def extract_single_ligand(pdb_text, resname, resnum, chain_id):
-    """PDB con un único ligando (residuo concreto)."""
-    structure = PDB.PDBParser(QUIET=True).get_structure("l", io.StringIO(pdb_text))
-    model = next(iter(structure))
+def pocket_residues(protein_pdb, ligand_pdb, dist=5.0):
+    """Residuos con algún átomo pesado a <= dist Å de algún átomo del ligando."""
+    if not ligand_pdb or not ligand_pdb.strip():
+        return []
+    prot = PDB.PDBParser(QUIET=True).get_structure("p", io.StringIO(protein_pdb))
+    lig = PDB.PDBParser(QUIET=True).get_structure("l", io.StringIO(ligand_pdb))
+    p_atoms = [a for a in prot.get_atoms() if a.element != "H" and is_amino_acid(a.get_parent())]
+    if not p_atoms:
+        return []
+    ns = PDB.NeighborSearch(p_atoms)
+    found = {}
+    for la in lig.get_atoms():
+        if la.element == "H":
+            continue
+        for pa in ns.search(la.coord, float(dist)):
+            r = pa.get_parent()
+            found[(r.get_parent().id, r.get_id()[1], r.get_resname().strip())] = r
+    out = []
+    for (ch, num, name), r in sorted(found.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        atom = r["CA"] if "CA" in r else next(iter(r))
+        out.append({"chain": ch, "resnum": int(num), "resname": name,
+                    "xyz": tuple(float(x) for x in atom.coord)})
+    return out
 
-    class Sel(PDB.Select):
-        def accept_model(self, m):
-            return m.id == model.id
 
-        def accept_chain(self, c):
-            return c.id == chain_id
-
-        def accept_residue(self, r):
-            return is_ligand(r) and r.get_resname().strip() == resname and r.get_id()[1] == resnum
-
-    buf = io.StringIO()
-    w = PDB.PDBIO()
-    w.set_structure(structure)
-    w.save(buf, Sel())
-    return buf.getvalue()
+CONVENTIONAL_LIGANDS = ["PQQ", "FAD", "FMN", "NAD", "NAP", "HEM", "ATP", "ADP", "GTP", "PLP"]
 
 
-def fetch_ligand_smiles(resname):
-    """SMILES de referencia del ligando (Chemical Component Dictionary de RCSB)."""
-    url = f"https://data.rcsb.org/rest/v1/core/chemcomp/{resname.strip().upper()}"
+def render_unconventional_ligand_dialog(
+    detected_raw_resnames: list[str],
+    default_map: dict[str, str],
+    key_prefix: str = "unconv_lig",
+) -> dict[str, str]:
+    """
+    Muestra alerta para residuos >3 caracteres (ej. LIG1) y permite elegir
+    un ligando convencional o introducir uno propio de hasta 3 letras.
+    Devuelve explicit_map actualizado.
+    """
+    overrides = dict(st.session_state.get(f"{key_prefix}_overrides", {}))
+    changes_log = []
+
+    for raw_name in detected_raw_resnames:
+        r_up = raw_name.strip().upper()
+        suggested = default_map.get(r_up, r_up[:3])
+        current_val = overrides.get(r_up, suggested)
+
+        st.warning(
+            f"⚠️ **Ligando no convencional detectado:** `{r_up}` "
+            f"(nombre normalizado por defecto: `{suggested}`)."
+        )
+
+        c_sel, c_txt = st.columns([1.4, 1])
+        options = ["Por defecto (normalizado)"] + CONVENTIONAL_LIGANDS + ["Escribir otro..."]
+        default_idx = options.index(current_val) if current_val in CONVENTIONAL_LIGANDS else 0
+
+        with c_sel:
+            choice = st.selectbox(
+                f"Asignar nombre convencional a `{r_up}`:",
+                options,
+                index=default_idx,
+                key=f"{key_prefix}_sel_{r_up}",
+            )
+
+        chosen_code = suggested
+        if choice == "Escribir otro...":
+            with c_txt:
+                typed = st.text_input(
+                    "Código (máx. 3 letras):",
+                    value=current_val if current_val not in CONVENTIONAL_LIGANDS else "",
+                    max_chars=3,
+                    key=f"{key_prefix}_txt_{r_up}",
+                    help="El estándar PDB admite como máximo 3 caracteres en el nombre del residuo.",
+                ).strip().upper()
+            if len(raw_name.strip()) > 0 and choice == "Escribir otro...":
+                st.caption("ℹ️ Introduce un código de **1 a 3 caracteres** (ej. `PQQ`).")
+            clean_typed = "".join(ch for ch in typed if ch.isalnum())[:3]
+            if typed and clean_typed != typed:
+                st.caption("⚠️ Se han eliminado caracteres no alfanuméricos o excedentes (>3).")
+            chosen_code = clean_typed if clean_typed else suggested
+        elif choice != "Por defecto (normalizado)":
+            chosen_code = choice
+
+        overrides[r_up] = chosen_code
+        if chosen_code != suggested:
+            changes_log.append(f"`{r_up}` → `{chosen_code}` (sugerido `{suggested}`)")
+        else:
+            changes_log.append(f"`{r_up}` → `{chosen_code}` (por defecto)")
+
+    st.session_state[f"{key_prefix}_overrides"] = overrides
+    if changes_log:
+        st.info("📝 **Mapeo activo de ligandos:** " + " | ".join(changes_log))
+
+    return overrides
+
+
+def build_boltz_colab_notebook(protein_tag, boltz_yaml):
+    """Genera un cuaderno .ipynb autocontenido para ejecutar Boltz-2 en Google Colab con GPU."""
+    cells = [
+        ("markdown", f"# 🧬 Predicción Biomolecular con Boltz-2 — BioDock Studio\n"
+                     f"**Trabajo:** `{protein_tag}`\n\n"
+                     f"### Instrucciones rápidas en Google Colab:\n"
+                     f"1. Ve al menú **Entorno de ejecución → Cambiar tipo de entorno de ejecución** y selecciona **GPU T4** (o superior).\n"
+                     f"2. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
+                     f"3. Al finalizar, se descargará `{protein_tag}_boltz_results.zip` listo para auditarlo en la Pestaña 1 (*Auditor de Confianza IA*) de **BioDock Studio**."),
+        ("code", "# 1. Verificar GPU asignada en Colab\n"
+                 "!nvidia-smi"),
+        ("code", "# 2. Instalar Boltz-2 en entorno aislado Python 3.12 con uv (~1 min)\n"
+                 "!pip install -q uv\n"
+                 "!uv venv /opt/boltz_env --python 3.12 && uv pip install --python /opt/boltz_env/bin/python boltz"),
+        ("code", f"# 3. Escribir configuración YAML generada por BioDock Studio\n"
+                 f"yaml_content = {boltz_yaml!r}\n\n"
+                 f"with open('{protein_tag}.yaml', 'w', encoding='utf-8') as f:\n"
+                 f"    f.write(yaml_content)\n\n"
+                 f"print('Archivo {protein_tag}.yaml guardado correctamente:')\n"
+                 f"print(yaml_content)"),
+        ("code", f"# 4. Ejecutar predicción con Boltz-2 (usando servidor MSA remoto)\n"
+                 f"!/opt/boltz_env/bin/boltz predict {protein_tag}.yaml \\\n"
+                 f"    --accelerator gpu \\\n"
+                 f"    --devices 1 \\\n"
+                 f"    --use_msa_server \\\n"
+                 f"    --out_dir ./out"),
+        ("code", f"# 5. Empaquetar y descargar resultados (.cif, confidence_*.json, affinity_*.json)\n"
+                 f"import shutil\n"
+                 f"from pathlib import Path\n\n"
+                 f"zip_base = '{protein_tag}_boltz_results'\n"
+                 f"if Path('./out').exists():\n"
+                 f"    shutil.make_archive(zip_base, 'zip', './out')\n"
+                 f"    print(f'Paquete generado: {{zip_base}}.zip')\n"
+                 f"    try:\n"
+                 f"        from google.colab import files\n"
+                 f"        files.download(f'{{zip_base}}.zip')\n"
+                 f"    except ImportError:\n"
+                 f"        print('Descarga el archivo desde el panel de archivos de la izquierda.')\n"
+                 f"else:\n"
+                 f"    print('Error: No se encontró la carpeta ./out. Revisa la salida del paso 4.')")
+    ]
+    return make_colab_notebook(cells)
+
+
+# ==============================================================================
+# SECCION 2  PESTAÑA 2 - PROPIEDADES FISICOQUIMICAS Y SECUENCIA
+# ==============================================================================
+def extract_rcsb_metadata(pdb_text):
+    """
+    Extrae metadatos detallados de los registros HEADER, TITLE, EXPDTA, JRNL, etc.
+    o estimaciones basadas en texto del PDB descargado de RCSB.
+    """
+    meta = {
+        "classification": "Desconocida",
+        "organism": "Desconocido",
+        "expression_system": "Desconocido",
+        "mutations": "Ninguna / No reportadas",
+        "method": "Desconocido",
+        "resolution": "No aplica / NMR o EM",
+        "is_membrane": False,
+        "membrane_clues": []
+    }
+    
+    if not pdb_text:
+        return meta
+
+    lines = pdb_text.splitlines()
+    
+    # Método de determinación y resolución
+    for line in lines:
+        if line.startswith("HEADER"):
+            meta["classification"] = line[10:50].strip()
+        elif line.startswith("EXPDTA"):
+            meta["method"] = line[6:].strip()
+        elif line.startswith("REMARK   2 RESOLUTION."):
+            res_match = re.search(r"([\d\.]+)\s+ANGSTROMS", line)
+            if res_match:
+                meta["resolution"] = f"{res_match.group(1)} Å"
+
+    full_text_upper = pdb_text.upper()
+    
+    # Búsqueda de organismo y sistema de expresión en registros SOURCE / COMPND
+    org_found, expr_found, mut_found = [], [], []
+    for line in lines:
+        if "ORGANISM_SCIENTIFIC:" in line:
+            org_found.append(line.split(":")[-1].strip().rstrip(";"))
+        if "EXPRESSION_SYSTEM:" in line:
+            expr_found.append(line.split(":")[-1].strip().rstrip(";"))
+        if "MUTATION:" in line or "MIP:" in line or "MUTAGENESIS" in line:
+            mut_found.append(line.strip())
+
+    if org_found:
+        meta["organism"] = ", ".join(set(org_found))
+    if expr_found:
+        meta["expression_system"] = ", ".join(set(expr_found))
+    if mut_found:
+        meta["mutations"] = " / ".join(set(mut_found[:3])) # Mostrar hasta 3
+
+    # Detección heurística de proteína de membrana
+    membrane_keywords = [
+        "MEMBRANE", "TRANSMEMBRANE", "G PROTEIN-COUPLED", "GPCR", "CHANNEL", 
+        "PUMP", "TRANSPORTER", "INTEGRAL MEMBRANE", "BETA BARREL", "RESPIRATORY CHAIN",
+        "PHOTOSYSTEM", "MITOCHONDRIAL", "UPTAKE", "EXCHANGER"
+    ]
+    
+    clues = []
+    for kw in membrane_keywords:
+        if kw in full_text_upper:
+            clues.append(kw)
+            
+    if clues or "ANTIMICROBIAL" in meta["classification"].upper():
+        meta["is_membrane"] = True
+        meta["membrane_clues"] = list(set(clues))[:4]
+
+    return meta
+
+
+def calculate_protein_properties(sequence_str):
+    if not sequence_str or len(sequence_str) < 3:
+        return None
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode('utf-8'))
+        clean_seq = re.sub(r'[^ACDEFGHIKLMNPQRSTVWY]', 'A', sequence_str)
+        analyser = ProtParam.ProteinAnalysis(clean_seq)
+        return {
+            "length": len(clean_seq),
+            "mw_kDa": round(analyser.molecular_weight() / 1000.0, 2),
+            "pi": round(analyser.isoelectric_point(), 2),
+            "aromaticity": round(analyser.aromaticity() * 100, 1),
+            "instability": round(analyser.instability_index(), 1),
+        }
     except Exception:
-        return ""
-    d = data.get("rcsb_chem_comp_descriptor") or {}
-    smi = d.get("smiles_stereo") or d.get("smiles")
-    if not smi:
-        for x in data.get("pdbx_chem_comp_descriptor") or []:
-            if "SMILES" in str(x.get("type", "")):
-                smi = x.get("descriptor")
-                break
-    return smi or ""
+        return None
 
 
-def pdb_coords(pdb_str):
-    """Coordenadas de átomos pesados de un bloque PDB."""
-    pts = []
-    for l in pdb_str.splitlines():
-        if l.startswith(("ATOM", "HETATM")):
-            el = (l[76:78].strip() or l[12:16].strip()[:1]).upper()
-            if el != "H":
-                pts.append((float(l[30:38]), float(l[38:46]), float(l[46:54])))
-    return pts
+def format_chain_block(residues, width=60):
+    out = []
+    for i in range(0, len(residues), width):
+        part = residues[i:i + width]
+        seq = "".join(r[0] for r in part)
+        ss = "".join({'H': 'H', 'E': 'E'}.get(r[2], '-') for r in part)
+        out.append(f"{part[0][1]:>5}  {seq}  {part[-1][1]}")
+        out.append(f"       {ss}")
+        out.append("")
+    return "\n".join(out)
 
 
+# ==============================================================================
+# SECCION 3  PESTAÑA 3 - PREPARACION DEL DOCKING (AutoDock Vina)
+# ==============================================================================
 def _clean_extra_hydrogens_pdb(pdb_text: str) -> str:
     """Elimina H añadidos con choque (<0.90 Å) o sobre carbonos que ya tienen 4 enlaces."""
     atoms = {}       # serial -> dict(line, elem, x, y, z)
@@ -1342,11 +2431,6 @@ def prepare_ligand(lig_pdb, smiles, ph, name):
     return _finalize_ligand(obmol, name, ph, info)
 
 
-def safe_name(text, default="lig"):
-    t = re.sub(r"[^A-Za-z0-9_.-]", "_", (text or "").strip())[:40].strip("._")
-    return t or default
-
-
 def read_external_ligands(filename, data, limit=500):
     """Lee ligandos de SDF/MOL/MOL2/PDB/SMI con Open Babel. Devuelve [(nombre, molécula pybel)]."""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "smi"
@@ -1448,15 +2532,6 @@ def prepare_external_ligand(obmol, name, ph, smiles=None):
                 info.append("✅ Conformación 3D generada con Open Babel (MMFF94).")
 
     return _finalize_ligand(obmol, name, ph, info)
-
-
-def zip_files(files):
-    """{nombre: texto} -> bytes de un ZIP."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for fname, content in files.items():
-            z.writestr(fname, content)
-    return buf.getvalue()
 
 
 def _charge_cofactors_to_pdbqt(
@@ -1576,705 +2651,6 @@ def prepare_receptor(pdb_str, ph, method):
     return {"pdbqt": pdbqt, "pdb": pdb_h, "n_h": n_h, "n_atoms_pdbqt": n_qt, "info": info}
 
 
-
-# --- INTERACCIONES LIGANDO–PROTEÍNA ---
-
-INTER_COLORS = {
-    "Puente de hidrógeno": "#4d9bff",
-    "Contacto hidrofóbico": "#c8c8c8",
-    "Puente salino": "#ffd166",
-    "Apilamiento π": "#ff4fd8",
-    "Interacción π–catión": "#ff9f43",
-    "Enlace de halógeno": "#19e3c5",
-    "Puente de agua": "#7fd1ff",
-    "Coordinación metálica": "#c084fc",
-    "Contacto polar (aprox.)": "#4d9bff",
-    "Contacto hidrofóbico (aprox.)": "#c8c8c8",
-}
-INTER_EMOJI = {
-    "Puente de hidrógeno": "🔵", "Contacto hidrofóbico": "⚪", "Puente salino": "🟡",
-    "Apilamiento π": "🟣", "Interacción π–catión": "🟠", "Enlace de halógeno": "🟢",
-    "Puente de agua": "💧", "Coordinación metálica": "🟪",
-    "Contacto polar (aprox.)": "🔵", "Contacto hidrofóbico (aprox.)": "⚪",
-}
-
-
-def _xyz(o):
-    """Coordenadas (x, y, z) de un átomo, anillo o grupo cargado de PLIP."""
-    for attr in ("coords", "center"):
-        v = getattr(o, attr, None)
-        if v is not None:
-            try:
-                return tuple(float(x) for x in v)
-            except TypeError:
-                pass
-    for attr in ("o", "x", "oxy", "m", "atom"):
-        sub = getattr(o, attr, None)
-        if sub is not None:
-            r = _xyz(sub)
-            if r:
-                return r
-    return None
-
-
-def _dist(a, b):
-    return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
-
-
-@st.cache_data(show_spinner=False)
-def build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id):
-    """Complejo para el análisis: proteína (cadenas elegidas) + aguas + iones + UN ligando (con CONECT)."""
-    selected = set(chains)
-    structure = PDB.PDBParser(QUIET=True).get_structure("c", io.StringIO(raw_pdb))
-    model = next(iter(structure))
-
-    def is_target(r):
-        return (is_ligand(r) and r.get_resname().strip() == resname
-                and r.get_id()[1] == resnum and r.get_parent().id == chain_id)
-
-    class Sel(PDB.Select):
-        def accept_model(self, m):
-            return m.id == model.id
-
-        def accept_chain(self, c):
-            return c.id in selected or c.id == chain_id
-
-        def accept_residue(self, r):
-            if is_target(r):
-                return True
-            if r.get_parent().id not in selected:
-                return False
-            return is_amino_acid(r) or is_water(r) or is_ion(r)
-
-    buf = io.StringIO()
-    w = PDB.PDBIO()
-    w.set_structure(structure)
-    w.save(buf, Sel(), preserve_atom_numbering=True)
-    allowed = selected | {chain_id}
-    # Los TER originales ocupan un nº de serie: hay que conservarlos para que los CONECT apunten bien
-    raw_ter = {int(l[6:11]): l for l in raw_pdb.splitlines()
-               if l.startswith("TER") and l[6:11].strip().isdigit() and len(l) > 21 and l[21] in allowed}
-    atom_lines, kept = [], set()
-    for l in buf.getvalue().splitlines():
-        if l.startswith(("ATOM", "HETATM")) and l[6:11].strip().isdigit():
-            atom_lines.append(l)
-            serial = int(l[6:11])
-            kept.add(serial)
-            if serial + 1 in raw_ter:
-                atom_lines.append(raw_ter[serial + 1])
-
-    # PLIP necesita los registros de conectividad originales (enlaces covalentes ligando–proteína, SS, etc.)
-    extra = []
-    for l in raw_pdb.splitlines():
-        if l.startswith("CONECT"):
-            nums = [int(l[i:i + 5]) for i in range(6, min(len(l), 31), 5) if l[i:i + 5].strip().isdigit()]
-            if nums and all(n in kept for n in nums):
-                extra.append(l)
-        elif l.startswith("LINK") and len(l) > 51 and l[21] in allowed and l[51] in allowed:
-            extra.append(l)
-        elif l.startswith("SSBOND") and len(l) > 29 and l[15] in allowed and l[29] in allowed:
-            extra.append(l)
-    header = [l for l in raw_pdb.splitlines() if l.startswith("HEADER")][:1]
-    order = {"HEADER": 0, "LINK": 1, "SSBOND": 1}
-    extra.sort(key=lambda l: order.get(l.split()[0], 2))
-    head_ext = [l for l in extra if not l.startswith("CONECT")]
-    conect = [l for l in extra if l.startswith("CONECT")]
-    return "\n".join(header + head_ext + atom_lines + conect + ["END"]) + "\n"
-
-
-_PYBEL_PATCHED = False
-
-
-def _patch_pybel_for_plip():
-    """PLIP pide la InChIKey del ligando solo para sus informes. Algunas instalaciones de
-    Open Babel no incluyen el formato InChI y PLIP se detiene; aquí ese paso se vuelve opcional."""
-    global _PYBEL_PATCHED
-    if _PYBEL_PATCHED:
-        return
-    original_write = pybel.Molecule.write
-
-    def safe_write(self, format="smi", filename=None, overwrite=False, opt=None):
-        if format in ("inchikey", "inchi"):
-            try:
-                return original_write(self, format, filename, overwrite, opt)
-            except Exception:
-                return ""
-        return original_write(self, format, filename, overwrite, opt)
-
-    pybel.Molecule.write = safe_write
-    _PYBEL_PATCHED = True
-
-
-def _plip_interactions(complex_pdb, key):
-    _patch_pybel_for_plip()
-    from plip.structure.preparation import PDBComplex
-    with tempfile.TemporaryDirectory() as td:
-        path = os.path.join(td, "complex.pdb")
-        with open(path, "w") as f:
-            f.write(complex_pdb)
-        mol = PDBComplex()
-        mol.load_pdb(path)
-        mol.analyze()
-    sets = mol.interaction_sets
-    iset = sets.get(key) or (next(iter(sets.values())) if sets else None)
-    if iset is None:
-        return []
-
-    items = []
-
-    def add(tipo, i, segs, label, dist=None, lig=None):
-        segs = [(a, b) for a, b in segs if a and b]
-        if not segs:
-            return
-        d = float(dist) if dist is not None else _dist(*segs[0])
-        items.append({"tipo": tipo, "resname": str(i.restype), "resnum": int(i.resnr),
-                      "chain": str(i.reschain), "dist": round(d, 2),
-                      "segs": segs, "lig": lig or segs[0][1],
-                      "label": label or tuple((segs[0][0][k] + segs[0][1][k]) / 2 for k in range(3))})
-
-    for i in iset.hbonds_pdon:       # proteína = dador, ligando = aceptor
-        add("Puente de hidrógeno", i, [(_xyz(i.d), _xyz(i.a))], _xyz(i.d),
-            getattr(i, "distance_ad", None), _xyz(i.a))
-    for i in iset.hbonds_ldon:       # proteína = aceptor, ligando = dador
-        add("Puente de hidrógeno", i, [(_xyz(i.d), _xyz(i.a))], _xyz(i.a),
-            getattr(i, "distance_ad", None), _xyz(i.d))
-    for i in iset.hydrophobic_contacts:
-        add("Contacto hidrofóbico", i, [(_xyz(i.bsatom), _xyz(i.ligatom))], _xyz(i.bsatom),
-            i.distance, _xyz(i.ligatom))
-    for i in list(iset.saltbridge_lneg) + list(iset.saltbridge_pneg):
-        pos, neg = _xyz(i.positive), _xyz(i.negative)
-        add("Puente salino", i, [(pos, neg)], pos if i.protispos else neg, i.distance,
-            neg if i.protispos else pos)
-    for i in iset.pistacking:
-        add("Apilamiento π", i, [(_xyz(i.proteinring), _xyz(i.ligandring))], _xyz(i.proteinring),
-            i.distance, _xyz(i.ligandring))
-    for i in list(iset.pication_laro) + list(iset.pication_paro):
-        ring, chg = _xyz(i.ring), _xyz(i.charge)
-        add("Interacción π–catión", i, [(ring, chg)], chg if i.protcharged else ring, i.distance,
-            ring if i.protcharged else chg)
-    for i in iset.halogen_bonds:
-        add("Enlace de halógeno", i, [(_xyz(i.don), _xyz(i.acc))], _xyz(i.acc), i.distance, _xyz(i.don))
-    for i in iset.water_bridges:
-        d, a, w = _xyz(i.d), _xyz(i.a), _xyz(i.water)
-        add("Puente de agua", i, [(d, w), (w, a)], d if i.protisdon else a,
-            getattr(i, "distance_aw", None), a if i.protisdon else d)
-    for i in iset.metal_complexes:
-        add("Coordinación metálica", i, [(_xyz(i.metal), _xyz(i.target))], None, i.distance, _xyz(i.target))
-    return items
-
-
-def _geometric_interactions(complex_pdb, resname, resnum, chain_id):
-    """Respaldo sin PLIP: contactos polares (N/O ≤ 3.5 Å) e hidrofóbicos (C–C ≤ 4.0 Å). Aproximado."""
-    structure = PDB.PDBParser(QUIET=True).get_structure("c", io.StringIO(complex_pdb))
-    model = next(iter(structure))
-    lig_atoms, prot_atoms = [], []
-    for ch in model:
-        for r in ch:
-            if is_ligand(r) and r.get_resname().strip() == resname and r.get_id()[1] == resnum and ch.id == chain_id:
-                lig_atoms += [a for a in r if a.element != "H"]
-            elif is_amino_acid(r):
-                prot_atoms += [(a, r, ch.id) for a in r if a.element != "H"]
-    if not lig_atoms or not prot_atoms:
-        return []
-    ns = PDB.NeighborSearch([a for a, _, _ in prot_atoms])
-    info = {id(a): (r, c) for a, r, c in prot_atoms}
-    items, seen_hphob = [], set()
-    for la in lig_atoms:
-        for pa in ns.search(la.coord, 4.0):
-            d = float(la - pa)
-            r, c = info[id(pa)]
-            el_l, el_p = la.element, pa.element
-            if el_l in ("N", "O") and el_p in ("N", "O") and d <= 3.5:
-                tipo = "Contacto polar (aprox.)"
-            elif el_l == "C" and el_p == "C" and d <= 4.0 and id(pa) not in seen_hphob:
-                tipo = "Contacto hidrofóbico (aprox.)"
-                seen_hphob.add(id(pa))
-            else:
-                continue
-            p1, p2 = tuple(float(x) for x in pa.coord), tuple(float(x) for x in la.coord)
-            items.append({"tipo": tipo, "resname": r.get_resname().strip(), "resnum": int(r.get_id()[1]),
-                          "chain": c, "dist": round(d, 2), "segs": [(p1, p2)], "label": p1, "lig": p2})
-    return items
-
-
-_ANALYSIS_VERSION = 3   # súbelo si cambias la lógica de análisis: invalida la caché
-
-
-@st.cache_data(show_spinner=False)
-def _plip_cached(raw_pdb, chains, resname, resnum, chain_id, _version=_ANALYSIS_VERSION):
-    """Solo se cachean los éxitos: si PLIP lanza una excepción, Streamlit no guarda nada."""
-    cpx = build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id)
-    return _plip_interactions(cpx, f"{resname}:{chain_id}:{resnum}")
-
-
-@st.cache_data(show_spinner=False)
-def _geometric_cached(raw_pdb, chains, resname, resnum, chain_id, _version=_ANALYSIS_VERSION):
-    cpx = build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id)
-    return _geometric_interactions(cpx, resname, resnum, chain_id)
-
-
-def analyze_interactions(raw_pdb, chains, resname, resnum, chain_id):
-    """Devuelve (interacciones, método, aviso). Sin caché propia: los errores nunca se memorizan."""
-    if HAS_PLIP:
-        try:
-            return _plip_cached(raw_pdb, chains, resname, resnum, chain_id), "PLIP", ""
-        except Exception as e:
-            fallback_msg = (f"PLIP falló ({type(e).__name__}: {str(e)[:120]}); "
-                            "se usa el análisis geométrico aproximado.")
-    else:
-        fallback_msg = "PLIP no está instalado (`pip install plip`); se usa el análisis geométrico aproximado."
-    try:
-        return (_geometric_cached(raw_pdb, chains, resname, resnum, chain_id),
-                "Geométrico (aproximado)", fallback_msg)
-    except Exception as e:
-        return [], "", f"No se pudieron calcular las interacciones: {e}"
-
-
-def draw_interactions(view, prot_idx, items, labels):
-    """Líneas discontinuas por interacción, residuos implicados en sticks y etiquetas."""
-    for it in items:
-        col = INTER_COLORS.get(it["tipo"], "#ffffff")
-        for p1, p2 in it["segs"]:
-            view.addCylinder({
-                'start': {'x': p1[0], 'y': p1[1], 'z': p1[2]},
-                'end': {'x': p2[0], 'y': p2[1], 'z': p2[2]},
-                'radius': 0.06, 'color': col, 'dashed': True,
-                'dashLength': 0.25, 'gapLength': 0.15, 'fromCap': 1, 'toCap': 1,
-            })
-
-    residues = {}
-    for it in items:
-        residues.setdefault((it["chain"], it["resnum"]), it)
-    if prot_idx is not None:
-        by_chain = {}
-        for (ch, num) in residues:
-            by_chain.setdefault(ch, []).append(num)
-        for ch, nums in by_chain.items():
-            view.addStyle({'model': prot_idx, 'chain': ch, 'resi': sorted(nums)},
-                          {'stick': {'colorscheme': 'cyanCarbon', 'radius': 0.18}})
-    if labels:
-        for (ch, num), it in residues.items():
-            x, y, z = it["label"]
-            view.addLabel(f"{it['resname']}{num}",
-                          {'position': {'x': x, 'y': y, 'z': z}, 'fontSize': 12, 'fontColor': 'white',
-                           'backgroundColor': '#000000', 'backgroundOpacity': 0.55,
-                           'borderThickness': 0, 'inFront': True, 'showBackground': True})
-
-
-
-# --- MAPA 2D DE INTERACCIONES ---
-
-_DASH = {
-    "Puente de hidrógeno": "7,4", "Contacto polar (aprox.)": "7,4",
-    "Contacto hidrofóbico": "2,4", "Contacto hidrofóbico (aprox.)": "2,4",
-    "Puente salino": "9,3", "Apilamiento π": "10,3,2,3", "Interacción π–catión": "10,3,2,3",
-    "Enlace de halógeno": "6,3", "Puente de agua": "3,3", "Coordinación metálica": "0",
-}
-
-
-def _res_color(resname):
-    for resns, col in PROPERTY_GROUPS:
-        if resname in resns:
-            return col
-    return "#9aa0aa"
-
-
-def heavy_atoms(mol):
-    """Molécula sin H. Con sanitización (recalcula los H implícitos de los aromáticos); si falla, sin ella."""
-    try:
-        return Chem.RemoveHs(mol)
-    except Exception:
-        h = Chem.RemoveHs(mol, sanitize=False)
-        h.UpdatePropertyCache(strict=False)
-        return h
-
-
-def ligand_mol_for_map(lig_pdb, smiles=""):
-    """Molécula RDKit del ligando (con órdenes de enlace si el SMILES encaja) y coordenadas 3D."""
-    mol = None
-    if smiles and smiles.strip():
-        try:
-            raw = Chem.MolFromPDBBlock(lig_pdb, sanitize=False, removeHs=True)
-            mol = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles.strip()), raw)
-        except Exception:
-            mol = None
-    if mol is None:
-        mol = Chem.MolFromPDBBlock(lig_pdb, sanitize=False, removeHs=True)
-        if mol is not None:
-            try:
-                mol.UpdatePropertyCache(strict=False)
-                Chem.SanitizeMol(mol, catchErrors=True)
-            except Exception:
-                pass
-    return mol
-
-
-def interaction_map_svg(mol, items, title="", dark=True, width=900, height=720):
-    """Diagrama 2D estilo LigPlot: ligando dibujado con RDKit y residuos en corona con líneas por tipo."""
-    from rdkit.Chem import rdDepictor
-    from rdkit.Chem.Draw import rdMolDraw2D
-
-    heavy = heavy_atoms(mol)
-    if heavy.GetNumConformers() == 0:
-        raise ValueError("El ligando no tiene coordenadas 3D.")
-    conf = heavy.GetConformer()
-    n = heavy.GetNumAtoms()
-    pos3d = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z)
-             for i in range(n)]
-
-    m2 = Chem.Mol(heavy)
-    try:
-        m2.UpdatePropertyCache(strict=False)
-        Chem.FastFindRings(m2)
-    except Exception:
-        pass
-    rdDepictor.Compute2DCoords(m2)
-
-    d = rdMolDraw2D.MolDraw2DSVG(width, height)
-    d.drawOptions().padding = 0.30
-    if dark:
-        try:
-            rdMolDraw2D.SetDarkMode(d)
-        except Exception:
-            try:
-                d.drawOptions().setBackgroundColour((0, 0, 0, 1))
-            except Exception:
-                pass
-    d.DrawMolecule(m2)
-    px = []
-    for i in range(n):
-        pt = d.GetDrawCoords(i)
-        px.append((pt.x, pt.y))
-    d.FinishDrawing()
-    svg = d.GetDrawingText().replace("encoding='iso-8859-1'", "encoding='UTF-8'")
-
-    fg = "#e8eaed" if dark else "#111111"
-    bg_text = "#000000" if dark else "#ffffff"
-    cx_l = sum(x for x, _ in px) / n
-    cy_l = sum(y for _, y in px) / n
-
-    def nearest(pt):
-        return min(range(n), key=lambda k: sum((pt[a] - pos3d[k][a]) ** 2 for a in range(3)))
-
-    nodes = {}
-    for it in items:
-        key = (it["chain"], it["resnum"], it["resname"])
-        nodes.setdefault(key, {"edges": []})["edges"].append((it["tipo"], nearest(it["lig"]), it["dist"]))
-
-    for key, nd in nodes.items():
-        mx = sum(px[a][0] for _, a, _ in nd["edges"]) / len(nd["edges"])
-        my = sum(px[a][1] for _, a, _ in nd["edges"]) / len(nd["edges"])
-        nd["ang"] = math.atan2(my - cy_l, mx - cx_l)
-
-    keys = sorted(nodes, key=lambda k: nodes[k]["ang"])
-    N = len(keys)
-    angs = [nodes[k]["ang"] for k in keys]
-    if N > 1:
-        gmin = min(0.42, 2 * math.pi / N * 0.9)
-        for _ in range(300):
-            for i in range(N):
-                j = (i + 1) % N
-                gap = angs[j] - angs[i] if j != 0 else angs[0] + 2 * math.pi - angs[-1]
-                if gap < gmin:
-                    delta = (gmin - gap) / 2
-                    angs[i] -= delta
-                    angs[j] += delta
-
-    W2, H2 = width / 2, height / 2
-    rx, ry = width / 2 - 70, height / 2 - 52
-    bw, bh = 98, 34
-    multi_chain = len({k[0] for k in keys}) > 1
-    out = ['<g font-family="Helvetica, Arial, sans-serif">']
-    present = []
-    labels_svg = []
-    nodes_svg = []
-
-    for ang, key in zip(angs, keys):
-        ncx, ncy = W2 + rx * math.cos(ang), H2 + ry * math.sin(ang)
-        color = _res_color(key[2])
-        for e_i, (tipo, a, dist) in enumerate(nodes[key]["edges"]):
-            if tipo not in present:
-                present.append(tipo)
-            ax, ay = px[a]
-            vx, vy = ncx - ax, ncy - ay
-            sx = (bw / 2) / abs(vx) if abs(vx) > 1e-6 else float("inf")
-            sy = (bh / 2) / abs(vy) if abs(vy) > 1e-6 else float("inf")
-            sc = min(sx, sy, 1.0)
-            ex, ey = ncx - vx * sc, ncy - vy * sc
-            lc = INTER_COLORS.get(tipo, "#ffffff")
-            dash = _DASH.get(tipo, "6,4")
-            out.append(f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
-                       f'stroke="{lc}" stroke-width="2.2" stroke-dasharray="{dash}" stroke-linecap="round"/>')
-            t = 0.42 + 0.12 * e_i
-            lx, ly = ax + (ex - ax) * t, ay + (ey - ay) * t
-            labels_svg.append(   # halo (trazo) + texto: se ve igual en navegadores y en visores SVG simples
-                f'<text x="{lx:.1f}" y="{ly - 4:.1f}" font-size="11" fill="{bg_text}" stroke="{bg_text}" '
-                f'stroke-width="3.5" text-anchor="middle">{dist:.2f}</text>'
-                f'<text x="{lx:.1f}" y="{ly - 4:.1f}" font-size="11" fill="{lc}" text-anchor="middle">'
-                f'{dist:.2f}</text>')
-        label = f"{key[2]}{key[1]}" + (f" ({key[0]})" if multi_chain else "")
-        nodes_svg.append(
-            f'<rect x="{ncx - bw / 2:.1f}" y="{ncy - bh / 2:.1f}" width="{bw}" height="{bh}" rx="9" '
-            f'fill="{color}" fill-opacity="0.22" stroke="{color}" stroke-width="2"/>'
-            f'<text x="{ncx:.1f}" y="{ncy + 5:.1f}" font-size="14" font-weight="bold" fill="{fg}" '
-            f'text-anchor="middle">{html_lib.escape(label)}</text>')
-
-    out += nodes_svg + labels_svg
-
-    # Título y leyenda
-    if title:
-        out.append(f'<text x="14" y="24" font-size="16" font-weight="bold" fill="{fg}">'
-                   f'{html_lib.escape(title)}</text>')
-    y0 = height - 14 - 18 * (len(present) - 1)
-    for k, tipo in enumerate(present):
-        yy = y0 + 18 * k
-        lc = INTER_COLORS.get(tipo, "#ffffff")
-        out.append(f'<line x1="14" y1="{yy - 4}" x2="48" y2="{yy - 4}" stroke="{lc}" stroke-width="2.2" '
-                   f'stroke-dasharray="{_DASH.get(tipo, "6,4")}"/>'
-                   f'<text x="56" y="{yy}" font-size="12" fill="{fg}">{html_lib.escape(tipo)}</text>')
-    leg = [("Hidrofóbico", "#ff9f43"), ("Polar", "#19e3c5"), ("Básico (+)", "#4d7cff"), ("Ácido (−)", "#ff4b5c")]
-    for k, (txt, col) in enumerate(leg):
-        yy = height - 14 - 18 * (len(leg) - 1 - k)
-        out.append(f'<rect x="{width - 130}" y="{yy - 11}" width="14" height="14" rx="3" fill="{col}" '
-                   f'fill-opacity="0.35" stroke="{col}"/><text x="{width - 110}" y="{yy}" font-size="12" '
-                   f'fill="{fg}">{txt}</text>')
-    out.append("</g>")
-    return svg.replace("</svg>", "".join(out) + "</svg>")
-
-
-def svg_img_html(svg, max_width="100%"):
-    b64 = base64.b64encode(svg.encode("utf-8")).decode()
-    return f'<img src="data:image/svg+xml;base64,{b64}" style="width:{max_width};border-radius:12px;border:1px solid #1e2430">'
-
-
-def ensure_smiles(pdb_name, lig_label, resname):
-    """SMILES del ligando cristalográfico (RCSB), guardado en sesión; sin red queda vacío."""
-    k = f"smiles_{pdb_name}_{lig_label}"
-    if k not in st.session_state or st.session_state[k] is None:
-        st.session_state[k] = fetch_ligand_smiles(resname) or ""
-    return st.session_state[k]
-
-
-# --- RESULTADOS DE DOCKING: LECTURA DE POSES Y ANÁLISIS ---
-
-_SCORE_RE = re.compile(r"REMARK VINA RESULT:\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)")
-_SCORE_KEYS = ("minimizedAffinity", "minimized_affinity", "vina_score", "Vina_score", "score",
-               "Score", "docking_score", "r_i_docking_score", "affinity")
-
-
-def parse_vina_scores(text):
-    parts = re.split(r"^MODEL", text, flags=re.M)
-    chunks = parts[1:] if len(parts) > 1 else [text]
-    out = []
-    for c in chunks:
-        m = _SCORE_RE.search(c)
-        out.append(tuple(float(x) for x in m.groups()) if m else (None, None, None))
-    return out
-
-
-def _mol_block(m):
-    return Chem.MolToMolBlock(m, kekulize=False)
-
-
-def detect_pose_format(filename, text):
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext in ("pdbqt", "sdf", "pdb"):
-        return ext
-    if "$$$$" in text or "M  END" in text:
-        return "sdf"
-    if "ROOT" in text and "ENDROOT" in text:
-        return "pdbqt"
-    return "pdb"
-
-
-@st.cache_data(show_spinner=False)
-def load_poses(filename, text, smiles=""):
-    """Devuelve (poses, método, avisos). Cada pose: dict(molblock, score, rmsd_lb, rmsd_ub)."""
-    fmt = detect_pose_format(filename, text)
-    warnings, mols, method = [], [], ""
-    scores = []
-
-    if fmt == "pdbqt":
-        scores = parse_vina_scores(text)
-        if HAS_MEEKO_READ and "REMARK SMILES" in text:   # solo los PDBQT preparados con Meeko lo traen
-            try:
-                pm = PDBQTMolecule(text, is_dlg=False, skip_typing=True)
-                base = RDKitMolCreate.from_pdbqt_mol(pm)[0]
-                for conf in base.GetConformers():
-                    m = Chem.Mol(base)
-                    m.RemoveAllConformers()
-                    m.AddConformer(Chem.Conformer(conf), assignId=True)
-                    mols.append(m)
-                method = "Meeko (órdenes de enlace y H tomados del SMILES guardado en el PDBQT)"
-            except Exception as e:
-                warnings.append(f"Meeko no pudo leer el PDBQT ({str(e)[:90]}); se usa Open Babel.")
-                mols = []
-    if fmt == "sdf":
-        sup = Chem.SDMolSupplier()
-        sup.SetData(text, removeHs=False)
-        for m in sup:
-            if m is None:
-                continue
-            sc = None
-            props = m.GetPropsAsDict()
-            for k in _SCORE_KEYS:
-                if k in props:
-                    try:
-                        sc = float(props[k])
-                        break
-                    except (TypeError, ValueError):
-                        pass
-            scores.append((sc, None, None))
-            mols.append(m)
-        method = "SDF"
-    if not mols and fmt in ("pdbqt", "pdb"):
-        with tempfile.TemporaryDirectory() as td:
-            path = os.path.join(td, f"p.{fmt}")
-            with open(path, "w") as f:
-                f.write(text)
-            obs = list(pybel.readfile(fmt, path))
-        for m in obs:
-            rd = Chem.MolFromMolBlock(m.write("mol"), sanitize=False, removeHs=False)
-            if rd is None:
-                continue
-            if smiles.strip():
-                try:
-                    heavy = Chem.RemoveHs(rd, sanitize=False)
-                    rd = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles.strip()), heavy)
-                except Exception as e:
-                    warnings.append(f"No se pudo aplicar el SMILES de plantilla ({str(e)[:80]}).")
-            mols.append(rd)
-        method = "Open Babel" + (" + plantilla SMILES" if smiles.strip() else
-                                 " (enlaces inferidos; aporta un SMILES para mayor fiabilidad)")
-        if fmt == "pdb":
-            scores = [(None, None, None)] * len(mols)
-        elif not scores:
-            scores = [(None, None, None)] * len(mols)
-
-    cl = parse_cluster_remarks(text) if fmt == "pdbqt" else []
-    poses = []
-    for k, m in enumerate(mols):
-        sc = scores[k] if k < len(scores) else (None, None, None)
-        cn, rn = cl[k] if k < len(cl) else (None, None)
-        poses.append({"molblock": _mol_block(m), "score": sc[0], "rmsd_lb": sc[1], "rmsd_ub": sc[2],
-                      "cluster_n": cn, "runs": rn})
-    return poses, method, warnings
-
-
-def pose_mol(molblock):
-    m = Chem.MolFromMolBlock(molblock, removeHs=False, sanitize=False)
-    m.UpdatePropertyCache(strict=False)
-    Chem.SanitizeMol(m, catchErrors=True)
-    return m
-
-
-def build_pose_complex(protein_pdb, mol, chain="Z", resname="LIG", resnum=1):
-    """Proteína + pose como HETATM con CONECT (numeración sin colisiones). Devuelve (pdb, clave PLIP)."""
-    plines = [l for l in protein_pdb.splitlines() if l.startswith(("ATOM", "HETATM", "TER"))]
-    sers = [int(l[6:11]) for l in plines if l[6:11].strip().isdigit()]
-    last = max(sers) if sers else 0
-    ter = f"TER   {last + 1:5d}"
-    serial = last + 2
-
-    heavy = heavy_atoms(mol)
-    block = Chem.MolToPDBBlock(heavy)
-    ser_map, lig_lines = {}, []
-    for l in block.splitlines():
-        if l.startswith(("ATOM", "HETATM")):
-            old = int(l[6:11])
-            ser_map[old] = serial
-            lig_lines.append("HETATM" + f"{serial:5d}" + l[11:17] + f"{resname:>3s}" + " " + chain
-                             + f"{resnum:4d}" + l[26:])
-            serial += 1
-    for l in block.splitlines():
-        if l.startswith("CONECT"):
-            nums = [int(l[i:i + 5]) for i in range(6, len(l.rstrip()), 5) if l[i:i + 5].strip().isdigit()]
-            if nums and all(x in ser_map for x in nums):
-                lig_lines.append("CONECT" + "".join(f"{ser_map[x]:5d}" for x in nums))
-    text = "\n".join(plines + [ter] + lig_lines + ["END"]) + "\n"
-    return text, f"{resname}:{chain}:{resnum}"
-
-
-@st.cache_data(show_spinner=False)
-def _plip_complex_cached(complex_pdb, key, _version=_ANALYSIS_VERSION):
-    return _plip_interactions(complex_pdb, key)
-
-
-def analyze_complex(complex_pdb, resname, resnum, chain_id):
-    """(interacciones, método, aviso) sobre un complejo ya montado. Los errores no se cachean."""
-    key = f"{resname}:{chain_id}:{resnum}"
-    if HAS_PLIP:
-        try:
-            return _plip_complex_cached(complex_pdb, key), "PLIP", ""
-        except Exception as e:
-            msg = (f"PLIP falló ({type(e).__name__}: {str(e)[:120]}); "
-                   "se usa el análisis geométrico aproximado.")
-    else:
-        msg = "PLIP no está instalado (`pip install plip`); se usa el análisis geométrico aproximado."
-    try:
-        return _geometric_interactions(complex_pdb, resname, resnum, chain_id), "Geométrico (aproximado)", msg
-    except Exception as e:
-        return [], "", f"No se pudieron calcular las interacciones: {e}"
-
-
-def build_pose_view(protein_pdb, mol, items, labels=True, ref_ligand_pdb="", cofactors=()):
-    view = py3Dmol.view(width=700, height=560)
-    view.setBackgroundColor('#000000')
-    view.addModel(protein_pdb, "pdb")
-    view.setStyle({'model': 0}, {'cartoon': {'color': '#9aa0aa', 'opacity': 0.85}})
-    
-    # PINTAR COFACTORES EN STICKS EN LA VISTA DE POSES
-    if cofactors:
-        view.addStyle({'model': 0, 'resn': list(cofactors)},
-                      {'stick': {'colorscheme': 'yellowCarbon', 'radius': 0.20}})
-        
-    heavy = heavy_atoms(mol)
-    view.addModel(Chem.MolToMolBlock(heavy, kekulize=False), "sdf")
-    view.setStyle({'model': 1}, {'stick': {'colorscheme': 'magentaCarbon', 'radius': 0.25}})
-    if ref_ligand_pdb.strip():
-        view.addModel(ref_ligand_pdb, "pdb")
-        view.setStyle({'model': 2}, {'stick': {'colorscheme': 'greenCarbon', 'radius': 0.12}})
-    if items:
-        draw_interactions(view, 0, items, labels)
-    view.zoomTo({'model': 1})
-    return view
-
-
-TYPE_CODE = {
-    "Puente de hidrógeno": "HB", "Contacto hidrofóbico": "HP", "Puente salino": "SB",
-    "Apilamiento π": "πS", "Interacción π–catión": "πC", "Enlace de halógeno": "HX",
-    "Puente de agua": "WB", "Coordinación metálica": "MC",
-    "Contacto polar (aprox.)": "HB~", "Contacto hidrofóbico (aprox.)": "HP~",
-}
-
-
-def Counter_types(items):
-    """{código: nº} por tipo de interacción, para la tabla resumen."""
-    out = {}
-    for it in items:
-        c = TYPE_CODE.get(it["tipo"], "?")
-        out[c] = out.get(c, 0) + 1
-    return out
-
-
-def interaction_matrix(per_pose):
-    """per_pose: [(etiqueta, items)] -> filas residuo × pose con códigos de interacción."""
-    rows = {}
-    for label, items in per_pose:
-        for it in items:
-            k = (it["chain"], it["resnum"], it["resname"])
-            rows.setdefault(k, {}).setdefault(label, set()).add(TYPE_CODE.get(it["tipo"], "?"))
-    table = []
-    for (ch, num, rn), d in rows.items():
-        row = {"Residuo": f"{rn}{num}", "Cadena": ch, "Nº poses": len(d)}
-        for label, _ in per_pose:
-            row[label] = ", ".join(sorted(d.get(label, [])))
-        table.append((num, row))
-    table.sort(key=lambda t: (-t[1]["Nº poses"], t[0]))
-    return [r for _, r in table]
-
-
-
 def render_ligand_results(results, pdb_name, prefix, kind="ext"):
     """Tabla, métricas y descargas para uno o varios ligandos preparados."""
     ok = [r for r in results if r.get("ok")]
@@ -2340,80 +2716,6 @@ def render_ligand_results(results, pdb_name, prefix, kind="ext"):
             width='stretch', key=f"{prefix}_pdb"
         )
 
-
-# --- CRIBADO VIRTUAL MASIVO (BATCH VINA / SLURM JOB ARRAY) ---
-
-_SUMMARIZE_VINA_PY = r'''#!/usr/bin/env python3
-"""
-Extrae las mejores afinidades de los archivos *_out.pdbqt generados en el cribado virtual
-y crea ranking_vina.csv ordenado de mayor a menor afinidad (ΔG más negativo).
-Uso: python3 summarize_vina.py
-"""
-import csv
-import glob
-import math
-import os
-import re
-
-R_KCAL = 0.0019872041  # kcal/(mol·K)
-TEMP_K = 298.15
-SCORE_RE = re.compile(r"REMARK VINA RESULT:\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)")
-
-
-def format_ki(dg):
-    ki = math.exp(dg / (R_KCAL * TEMP_K))
-    if ki >= 1.0:
-        return "> 1 M"
-    for unit, factor in (("mM", 1e-3), ("uM", 1e-6), ("nM", 1e-9)):
-        if ki >= factor:
-            return f"{ki / factor:.3g} {unit}"
-    return f"{ki / 1e-12:.3g} pM"
-
-
-def main():
-    files = sorted(glob.glob(os.path.join("results", "*_out.pdbqt")))
-    if not files:
-        print("No se encontraron archivos results/*_out.pdbqt")
-        return
-
-    ranking = []
-    for path in files:
-        lig_name = os.path.basename(path).replace("_out.pdbqt", "")
-        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-            txt = fh.read()
-        scores = [float(m.group(1)) for m in SCORE_RE.finditer(txt)]
-        if scores:
-            best_dg = scores[0]
-            ranking.append({
-                "Rank": 0,
-                "Ligando": lig_name,
-                "Mejor_Afinidad_kcal_mol": round(best_dg, 3),
-                "Ki_estimada_298K": format_ki(best_dg),
-                "Num_Poses": len(scores),
-                "Archivo_Salida": os.path.basename(path),
-            })
-
-    ranking.sort(key=lambda r: r["Mejor_Afinidad_kcal_mol"])
-    for idx, row in enumerate(ranking, start=1):
-        row["Rank"] = idx
-
-    out_csv = "ranking_vina.csv"
-    with open(out_csv, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(
-            fh,
-            fieldnames=["Rank", "Ligando", "Mejor_Afinidad_kcal_mol", "Ki_estimada_298K", "Num_Poses", "Archivo_Salida"],
-        )
-        writer.writeheader()
-        writer.writerows(ranking)
-
-    print(f"Ranking guardado en {out_csv} ({len(ranking)} ligandos evaluados).")
-    for row in ranking[:10]:
-        print(f"  #{row['Rank']:>3d}  {row['Ligando']:<25s}  {row['Mejor_Afinidad_kcal_mol']:>7.2f} kcal/mol  (Ki ~ {row['Ki_estimada_298K']})")
-
-
-if __name__ == "__main__":
-    main()
-'''
 
 def build_vina_colab_notebook(
     pdb_name,
@@ -3100,335 +3402,212 @@ fi
     return files
 
 
-# --- BOLSILLO, SESIÓN PYMOL, RMSD Y VINA ---
+# ==============================================================================
+# SECCION 4  PESTAÑA 4 - RESULTADOS DE DOCKING (poses, Ki y RMSD)
+# ==============================================================================
+_SCORE_RE = re.compile(r"REMARK VINA RESULT:\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)")
 
-HAS_PYMOL = importlib.util.find_spec("pymol") is not None
+_SCORE_KEYS = ("minimizedAffinity", "minimized_affinity", "vina_score", "Vina_score", "score",
+               "Score", "docking_score", "r_i_docking_score", "affinity")
 
 
-@st.cache_data(show_spinner=False)
-def pocket_residues(protein_pdb, ligand_pdb, dist=5.0):
-    """Residuos con algún átomo pesado a <= dist Å de algún átomo del ligando."""
-    if not ligand_pdb or not ligand_pdb.strip():
-        return []
-    prot = PDB.PDBParser(QUIET=True).get_structure("p", io.StringIO(protein_pdb))
-    lig = PDB.PDBParser(QUIET=True).get_structure("l", io.StringIO(ligand_pdb))
-    p_atoms = [a for a in prot.get_atoms() if a.element != "H" and is_amino_acid(a.get_parent())]
-    if not p_atoms:
-        return []
-    ns = PDB.NeighborSearch(p_atoms)
-    found = {}
-    for la in lig.get_atoms():
-        if la.element == "H":
-            continue
-        for pa in ns.search(la.coord, float(dist)):
-            r = pa.get_parent()
-            found[(r.get_parent().id, r.get_id()[1], r.get_resname().strip())] = r
+_CLUSTER_RE = re.compile(r"REMARK CLUSTER\s+(\d+)\s+(\d+)")
+
+_AD_EL = {"A": "C", "NA": "N", "NS": "N", "OA": "O", "OS": "O", "SA": "S", "HD": "H", "HS": "H"}
+
+R_KCAL = 0.0019872041    # kcal/(mol·K)
+
+
+def parse_vina_scores(text):
+    parts = re.split(r"^MODEL", text, flags=re.M)
+    chunks = parts[1:] if len(parts) > 1 else [text]
     out = []
-    for (ch, num, name), r in sorted(found.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        atom = r["CA"] if "CA" in r else next(iter(r))
-        out.append({"chain": ch, "resnum": int(num), "resname": name,
-                    "xyz": tuple(float(x) for x in atom.coord)})
+    for c in chunks:
+        m = _SCORE_RE.search(c)
+        out.append(tuple(float(x) for x in m.groups()) if m else (None, None, None))
     return out
 
 
-_PLIP_PSE_SCRIPT = r"""
-import sys, os
-outdir, path, key = sys.argv[1], sys.argv[2], sys.argv[3]
-from openbabel import pybel
-_orig = pybel.Molecule.write
-def _safe(self, format="smi", filename=None, overwrite=False, opt=None):
-    if format in ("inchikey", "inchi"):
+def parse_cluster_remarks(text):
+    parts = re.split(r"^MODEL", text, flags=re.M)
+    chunks = parts[1:] if len(parts) > 1 else [text]
+    out = []
+    for c in chunks:
+        m = _CLUSTER_RE.search(c)
+        out.append((int(m.group(1)), int(m.group(2))) if m else (None, None))
+    return out
+
+
+def _mol_block(m):
+    return Chem.MolToMolBlock(m, kekulize=False)
+
+
+def detect_pose_format(filename, text):
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext in ("pdbqt", "sdf", "pdb"):
+        return ext
+    if "$$$$" in text or "M  END" in text:
+        return "sdf"
+    if "ROOT" in text and "ENDROOT" in text:
+        return "pdbqt"
+    return "pdb"
+
+
+@st.cache_data(show_spinner=False)
+def load_poses(filename, text, smiles=""):
+    """Devuelve (poses, método, avisos). Cada pose: dict(molblock, score, rmsd_lb, rmsd_ub)."""
+    fmt = detect_pose_format(filename, text)
+    warnings, mols, method = [], [], ""
+    scores = []
+
+    if fmt == "pdbqt":
+        scores = parse_vina_scores(text)
+        if HAS_MEEKO_READ and "REMARK SMILES" in text:   # solo los PDBQT preparados con Meeko lo traen
+            try:
+                pm = PDBQTMolecule(text, is_dlg=False, skip_typing=True)
+                base = RDKitMolCreate.from_pdbqt_mol(pm)[0]
+                for conf in base.GetConformers():
+                    m = Chem.Mol(base)
+                    m.RemoveAllConformers()
+                    m.AddConformer(Chem.Conformer(conf), assignId=True)
+                    mols.append(m)
+                method = "Meeko (órdenes de enlace y H tomados del SMILES guardado en el PDBQT)"
+            except Exception as e:
+                warnings.append(f"Meeko no pudo leer el PDBQT ({str(e)[:90]}); se usa Open Babel.")
+                mols = []
+    if fmt == "sdf":
+        sup = Chem.SDMolSupplier()
+        sup.SetData(text, removeHs=False)
+        for m in sup:
+            if m is None:
+                continue
+            sc = None
+            props = m.GetPropsAsDict()
+            for k in _SCORE_KEYS:
+                if k in props:
+                    try:
+                        sc = float(props[k])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            scores.append((sc, None, None))
+            mols.append(m)
+        method = "SDF"
+    if not mols and fmt in ("pdbqt", "pdb"):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, f"p.{fmt}")
+            with open(path, "w") as f:
+                f.write(text)
+            obs = list(pybel.readfile(fmt, path))
+        for m in obs:
+            rd = Chem.MolFromMolBlock(m.write("mol"), sanitize=False, removeHs=False)
+            if rd is None:
+                continue
+            if smiles.strip():
+                try:
+                    heavy = Chem.RemoveHs(rd, sanitize=False)
+                    rd = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles.strip()), heavy)
+                except Exception as e:
+                    warnings.append(f"No se pudo aplicar el SMILES de plantilla ({str(e)[:80]}).")
+            mols.append(rd)
+        method = "Open Babel" + (" + plantilla SMILES" if smiles.strip() else
+                                 " (enlaces inferidos; aporta un SMILES para mayor fiabilidad)")
+        if fmt == "pdb":
+            scores = [(None, None, None)] * len(mols)
+        elif not scores:
+            scores = [(None, None, None)] * len(mols)
+
+    cl = parse_cluster_remarks(text) if fmt == "pdbqt" else []
+    poses = []
+    for k, m in enumerate(mols):
+        sc = scores[k] if k < len(scores) else (None, None, None)
+        cn, rn = cl[k] if k < len(cl) else (None, None)
+        poses.append({"molblock": _mol_block(m), "score": sc[0], "rmsd_lb": sc[1], "rmsd_ub": sc[2],
+                      "cluster_n": cn, "runs": rn})
+    return poses, method, warnings
+
+
+def pose_mol(molblock):
+    m = Chem.MolFromMolBlock(molblock, removeHs=False, sanitize=False)
+    m.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(m, catchErrors=True)
+    return m
+
+
+def build_pose_complex(protein_pdb, mol, chain="Z", resname="LIG", resnum=1):
+    """Proteína + pose como HETATM con CONECT (numeración sin colisiones). Devuelve (pdb, clave PLIP)."""
+    plines = [l for l in protein_pdb.splitlines() if l.startswith(("ATOM", "HETATM", "TER"))]
+    sers = [int(l[6:11]) for l in plines if l[6:11].strip().isdigit()]
+    last = max(sers) if sers else 0
+    ter = f"TER   {last + 1:5d}"
+    serial = last + 2
+
+    heavy = heavy_atoms(mol)
+    block = Chem.MolToPDBBlock(heavy)
+    ser_map, lig_lines = {}, []
+    for l in block.splitlines():
+        if l.startswith(("ATOM", "HETATM")):
+            old = int(l[6:11])
+            ser_map[old] = serial
+            lig_lines.append("HETATM" + f"{serial:5d}" + l[11:17] + f"{resname:>3s}" + " " + chain
+                             + f"{resnum:4d}" + l[26:])
+            serial += 1
+    for l in block.splitlines():
+        if l.startswith("CONECT"):
+            nums = [int(l[i:i + 5]) for i in range(6, len(l.rstrip()), 5) if l[i:i + 5].strip().isdigit()]
+            if nums and all(x in ser_map for x in nums):
+                lig_lines.append("CONECT" + "".join(f"{ser_map[x]:5d}" for x in nums))
+    text = "\n".join(plines + [ter] + lig_lines + ["END"]) + "\n"
+    return text, f"{resname}:{chain}:{resnum}"
+
+
+@st.cache_data(show_spinner=False)
+def _plip_complex_cached(complex_pdb, key, _version=_ANALYSIS_VERSION):
+    return _plip_interactions(complex_pdb, key)
+
+
+def analyze_complex(complex_pdb, resname, resnum, chain_id):
+    """(interacciones, método, aviso) sobre un complejo ya montado. Los errores no se cachean."""
+    key = f"{resname}:{chain_id}:{resnum}"
+    if HAS_PLIP:
         try:
-            return _orig(self, format, filename, overwrite, opt)
-        except Exception:
-            return ""
-    return _orig(self, format, filename, overwrite, opt)
-pybel.Molecule.write = _safe
-from plip.basic import config
-config.PYMOL = True
-config.SILENT = True
-config.OUTPATH = outdir.rstrip("/") + "/"
-config.BASEPATH = config.OUTPATH
-from plip.structure.preparation import PDBComplex
-from plip.basic.remote import VisualizerData
-from plip.visualization.visualize import visualize_in_pymol
-mol = PDBComplex()
-mol.output_path = outdir
-mol.load_pdb(path)
-mol.analyze()
-done = 0
-for site in sorted(mol.interaction_sets):
-    if site == key and len(mol.interaction_sets[site].interacting_res) > 0:
-        visualize_in_pymol(VisualizerData(mol, site))
-        done += 1
-print("PSE_DONE", done)
-"""
-
-
-def build_pml(items, lig_sel, complex_name="complejo.pdb", session_name="interacciones.pse"):
-    """Script de PyMOL que reproduce la visualización (respaldo cuando PyMOL no está instalado)."""
-    py_colors = {"Puente de hidrógeno": "marine", "Contacto hidrofóbico": "gray70", "Puente salino": "yellow",
-                 "Apilamiento π": "magenta", "Interacción π–catión": "orange", "Enlace de halógeno": "cyan",
-                 "Puente de agua": "lightblue", "Coordinación metálica": "violet",
-                 "Contacto polar (aprox.)": "marine", "Contacto hidrofóbico (aprox.)": "gray70"}
-    lines = [f"load {complex_name}, complejo", "hide everything", "bg_color black",
-             "show cartoon, polymer", "color gray70, polymer", f"select ligando, {lig_sel}",
-             "show sticks, ligando", "util.cbag ligando", "set stick_radius, 0.2, ligando"]
-    resi_sel = sorted({(it["chain"], it["resnum"]) for it in items})
-    if resi_sel:
-        parts = [f"(chain {c} and resi {n})" for c, n in resi_sel]
-        lines += [f"select sitio, polymer and ({' or '.join(parts)})", "show sticks, sitio",
-                  "util.cbac sitio", "label sitio and name CA, resn+resi"]
-    for k, it in enumerate(items):
-        col = py_colors.get(it["tipo"], "white")
-        gname = {"Puente de hidrógeno": "HBonds", "Contacto hidrofóbico": "Hydrophobic",
-                 "Puente salino": "SaltBridges", "Apilamiento π": "PiStacking",
-                 "Interacción π–catión": "PiCation", "Enlace de halógeno": "HalogenBonds",
-                 "Puente de agua": "WaterBridges", "Coordinación metálica": "MetalComplexes",
-                 "Contacto polar (aprox.)": "PolarContacts",
-                 "Contacto hidrofóbico (aprox.)": "HydrophobicApprox"}.get(it["tipo"], "Interactions")
-        for j, (p1, p2) in enumerate(it["segs"]):
-            a, b = f"ps_{k}_{j}a", f"ps_{k}_{j}b"
-            lines += [f"pseudoatom {a}, pos=[{p1[0]:.3f},{p1[1]:.3f},{p1[2]:.3f}]",
-                      f"pseudoatom {b}, pos=[{p2[0]:.3f},{p2[1]:.3f},{p2[2]:.3f}]",
-                      f"distance {gname}, {a}, {b}", f"color {col}, {gname}",
-                      f"set dash_color, {col}, {gname}", f"hide everything, {a} or {b}"]
-    lines += ["set dash_gap, 0.3", "set dash_radius, 0.07", "set label_color, white", "set label_size, 14",
-              "zoom ligando, 8", f"save {session_name}"]
-    return "\n".join(lines) + "\n"
-
-
-_PYMOL_CHECK = {}
-
-
-def build_chimerax_cxc(items, lig_sel_cxc, complex_name="complejo.pdb"):
-    """Script de comandos para UCSF ChimeraX (.cxc) que reproduce el complejo y las interacciones."""
-    cx_colors = {
-        "Puente de hidrógeno": "#4d9bff",
-        "Contacto hidrofóbico": "#c8c8c8",
-        "Puente salino": "#ffd166",
-        "Apilamiento π": "#ff4fd8",
-        "Interacción π–catión": "#ff9f43",
-        "Enlace de halógeno": "#19e3c5",
-        "Puente de agua": "#7fd1ff",
-        "Coordinación metálica": "#c084fc",
-        "Contacto polar (aprox.)": "#4d9bff",
-        "Contacto hidrofóbico (aprox.)": "#c8c8c8",
-    }
-    lines = [
-        f"open {complex_name}",
-        "hide atoms",
-        "cartoon",
-        "color protein #b8bcc6 cartoons",
-        f"select {lig_sel_cxc}",
-        "show sel",
-        "style sel stick",
-        "color sel byhetero",
-        "size sel stickRadius 0.22",
-    ]
-    resi_sel = sorted({(it["chain"], it["resnum"]) for it in items})
-    if resi_sel:
-        parts = [f"/{c}:{n}" for c, n in resi_sel]
-        sel_str = " ".join(parts)
-        lines += [
-            f"select {sel_str}",
-            "show sel",
-            "style sel stick",
-            "color sel byhetero",
-            f"label ({sel_str}) & @CA text \"{{0.name}}{{0.number}}\" color white height 1.1",
-        ]
-    for k, it in enumerate(items):
-        col = cx_colors.get(it["tipo"], "#ffffff")
-        for j, (p1, p2) in enumerate(it["segs"]):
-            lines.append(
-                f"shape cylinder fromPoint {p1[0]:.3f},{p1[1]:.3f},{p1[2]:.3f} "
-                f"toPoint {p2[0]:.3f},{p2[1]:.3f},{p2[2]:.3f} radius 0.06 color {col} "
-                f"name inter_{k}_{j}"
-            )
-    lines += [
-        "select clear",
-        "set bgColor black",
-        "lighting soft",
-        "graphics silhouettes true width 1.5",
-        f"view {lig_sel_cxc}",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def render_3d_png_capture_button(filename: str, button_label: str = "📷 Descargar imagen PNG", key_suffix: str = "v"):
-    """Botón HTML+JS que captura el canvas WebGL del visor 3D ACTIVO Y VISIBLE en la pestaña actual."""
-    safe_fn = filename.replace('"', '').replace("'", "")
-    html_code = f"""
-    <div style="display:flex;align-items:center;gap:10px;margin:4px 0 8px 0;">
-      <button id="btn_{key_suffix}" onclick="capture3D_{key_suffix}()"
-        style="background:#1e3a5f;color:white;border:none;border-radius:6px;padding:7px 14px;
-               font-size:13px;font-weight:600;cursor:pointer;font-family:sans-serif;
-               box-shadow:0 1px 3px rgba(0,0,0,0.2);">
-        {button_label}
-      </button>
-      <span id="msg_{key_suffix}" style="font-size:12px;color:#555;font-family:sans-serif;"></span>
-    </div>
-    <script>
-    function capture3D_{key_suffix}() {{
-      const msg = document.getElementById("msg_{key_suffix}");
-      try {{
-        const iframes = window.parent.document.querySelectorAll("iframe");
-        let targetCanvas = null;
-        for (const ifr of iframes) {{
-          try {{
-            // Ignorar iframes ocultos de otras pestañas de Streamlit
-            if (ifr.offsetParent === null) continue;
-            const rect = ifr.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 200) continue;
-
-            const win = ifr.contentWindow;
-            const cvs = win.document.querySelector("canvas");
-            if (cvs && cvs.width >= 600) {{
-              targetCanvas = cvs;
-              break;
-            }}
-          }} catch(e) {{}}
-        }}
-        if (!targetCanvas) {{
-          msg.textContent = "⚠️ No se detectó el visor 3D activo.";
-          return;
-        }}
-        const dataURL = targetCanvas.toDataURL("image/png");
-        const a = document.createElement("a");
-        a.href = dataURL;
-        a.download = "{safe_fn}";
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        msg.textContent = "✅ Descargado: {safe_fn}";
-      }} catch (err) {{
-        msg.textContent = "❌ Error al capturar: " + err.message;
-      }}
-    }}
-    </script>
-    """
-    components.html(html_code, height=46)
-
-
-def pymol_module_status():
-    """(ok, mensaje): ¿se puede importar realmente el motor de PyMOL? (find_spec no basta: en Windows
-    el paquete puede estar instalado y fallar al cargar sus DLL)."""
-    if "r" in _PYMOL_CHECK:
-        return _PYMOL_CHECK["r"]
-    if importlib.util.find_spec("pymol") is None:
-        res = (False, "el módulo `pymol` no está instalado (`pip install pymol-open-source`).")
+            return _plip_complex_cached(complex_pdb, key), "PLIP", ""
+        except Exception as e:
+            msg = (f"PLIP falló ({type(e).__name__}: {str(e)[:120]}); "
+                   "se usa el análisis geométrico aproximado.")
     else:
-        try:
-            r = subprocess.run([sys.executable, "-c", "import pymol._cmd"], capture_output=True,
-                               text=True, timeout=90)
-            if r.returncode == 0:
-                res = (True, "")
-            else:
-                lines = (r.stderr or r.stdout).strip().splitlines()
-                err = lines[-1][:220] if lines else "error desconocido"
-                hint = ""
-                if "DLL" in err:
-                    hint = (" En Windows suele faltar «Microsoft Visual C++ Redistributable» (x64, 2015-2022) "
-                            "o hay una incompatibilidad con tu versión de Python; la vía más fiable es un entorno "
-                            "conda-forge (`conda install -c conda-forge pymol-open-source`).")
-                res = (False, f"el módulo `pymol` está instalado pero no carga ({err}).{hint}")
-        except Exception as e:
-            res = (False, f"no se pudo comprobar PyMOL ({str(e)[:120]}).")
-    _PYMOL_CHECK["r"] = res
-    return res
+        msg = "PLIP no está instalado (`pip install plip`); se usa el análisis geométrico aproximado."
+    try:
+        return _geometric_interactions(complex_pdb, resname, resnum, chain_id), "Geométrico (aproximado)", msg
+    except Exception as e:
+        return [], "", f"No se pudieron calcular las interacciones: {e}"
 
 
-def find_pymol_exe(custom=""):
-    """Ejecutable de PyMOL instalado (para crear el .pse con un script cuando el módulo Python no carga)."""
-    cands = []
-    if custom and custom.strip():
-        cands.append(custom.strip().strip('"'))
-    cands += ["pymol", "pymol.exe", "PyMOLWin.exe"]
-    if os.name == "nt":
-        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
-                     os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramData")):
-            if base:
-                cands += glob.glob(os.path.join(base, "PyMOL*", "PyMOLWin.exe"))
-                cands += glob.glob(os.path.join(base, "*", "PyMOL*", "PyMOLWin.exe"))
-    for c in cands:
-        path = c if os.path.isfile(c) else shutil.which(c)
-        if path:
-            return path
-    return None
-
-
-def pymol_ui(prefix):
-    """Estado de PyMOL en la interfaz; devuelve la ruta opcional del ejecutable."""
-    ok, msg = pymol_module_status()
-    if ok:
-        st.caption("PyMOL: ✅ módulo Python operativo (la sesión .pse la crea PLIP).")
-        return ""
-    st.caption("PyMOL: ⚠️ " + msg)
-    custom = st.text_input("Ruta del ejecutable de PyMOL (opcional)", key=f"{prefix}_pymol_exe",
-                           help="Si tienes PyMOL instalado (p. ej. PyMOLWin.exe), la app lo usa para crear el .pse "
-                                "a partir de un script con las interacciones (colores y estilo propios de la app).")
-    exe = find_pymol_exe(custom)
-    st.caption(f"Ejecutable de PyMOL: {exe}" if exe else
-               "No se encontró ningún ejecutable de PyMOL: se entregará un ZIP con el script .pml.")
-    return custom
-
-
-def export_pymol_session(complex_pdb, key, items, lig_sel, pymol_exe=""):
-    """(bytes, nombre, descripción). 1) .pse real de PLIP (módulo pymol); 2) .pse creado con el ejecutable de
-    PyMOL a partir de un script; 3) ZIP con complejo + .pml."""
-    notes = []
-    mod_ok, mod_msg = pymol_module_status()
-    if mod_ok and HAS_PLIP:
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                path = os.path.join(td, "complejo.pdb")
-                with open(path, "w") as f:
-                    f.write(complex_pdb)
-                proc = subprocess.run([sys.executable, "-c", _PLIP_PSE_SCRIPT, td, path, key],
-                                      capture_output=True, text=True, timeout=600, cwd=td)
-                pses = [f for f in os.listdir(td) if f.endswith(".pse")]
-                if proc.returncode == 0 and pses:
-                    with open(os.path.join(td, pses[0]), "rb") as f:
-                        return f.read(), pses[0], "Sesión de PyMOL generada por PLIP (.pse)."
-                notes.append("PLIP/PyMOL no pudo crear el .pse: " + (proc.stderr or proc.stdout).strip()[-150:])
-        except Exception as e:
-            notes.append(f"PLIP/PyMOL falló: {str(e)[:150]}")
-    elif not mod_ok:
-        notes.append(mod_msg[0].upper() + mod_msg[1:])
-
-    pml = build_pml(items, lig_sel)
-    exe = find_pymol_exe(pymol_exe)
-    if exe:
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                with open(os.path.join(td, "complejo.pdb"), "w") as f:
-                    f.write(complex_pdb)
-                with open(os.path.join(td, "interacciones.pml"), "w") as f:
-                    f.write(pml)
-                subprocess.run([exe, "-cq", "interacciones.pml"], cwd=td, capture_output=True, text=True,
-                               timeout=300)
-                pse_path = os.path.join(td, "interacciones.pse")
-                if os.path.exists(pse_path):
-                    with open(pse_path, "rb") as f:
-                        return (f.read(), "interacciones.pse",
-                                " ".join(notes) + " Sesión creada con tu PyMOL a partir de un script con las "
-                                "interacciones de PLIP (colores y estilo propios de la app, no los de PLIP).")
-                notes.append("El ejecutable de PyMOL no generó el .pse.")
-        except Exception as e:
-            notes.append(f"Fallo al ejecutar PyMOL: {str(e)[:120]}")
-    elif mod_ok is False:
-        notes.append("No se encontró un ejecutable de PyMOL.")
-
-    zbytes = zip_files({"complejo.pdb": complex_pdb, "interacciones.pml": pml,
-                        "LEEME.txt": "Abre PyMOL en esta carpeta y ejecuta:  pymol interacciones.pml\n"
-                                     "Se crea interacciones.pse con el complejo y las interacciones.\n"})
-    return (zbytes, "interacciones_pymol.zip",
-            " ".join(notes) + " Se entrega un ZIP: ejecuta `pymol interacciones.pml` para obtener el .pse.")
+def build_pose_view(protein_pdb, mol, items, labels=True, ref_ligand_pdb="", cofactors=()):
+    view = py3Dmol.view(width=700, height=560)
+    view.setBackgroundColor('#000000')
+    view.addModel(protein_pdb, "pdb")
+    view.setStyle({'model': 0}, {'cartoon': {'color': '#9aa0aa', 'opacity': 0.85}})
+    
+    # PINTAR COFACTORES EN STICKS EN LA VISTA DE POSES
+    if cofactors:
+        view.addStyle({'model': 0, 'resn': list(cofactors)},
+                      {'stick': {'colorscheme': 'yellowCarbon', 'radius': 0.20}})
+        
+    heavy = heavy_atoms(mol)
+    view.addModel(Chem.MolToMolBlock(heavy, kekulize=False), "sdf")
+    view.setStyle({'model': 1}, {'stick': {'colorscheme': 'magentaCarbon', 'radius': 0.25}})
+    if ref_ligand_pdb.strip():
+        view.addModel(ref_ligand_pdb, "pdb")
+        view.setStyle({'model': 2}, {'stick': {'colorscheme': 'greenCarbon', 'radius': 0.12}})
+    if items:
+        draw_interactions(view, 0, items, labels)
+    view.zoomTo({'model': 1})
+    return view
 
 
 def _skeleton(mol):
     """Átomos pesados y enlaces simples (sin órdenes): permite comparar grafos de distinta procedencia."""
-    import numpy as np
     heavy = heavy_atoms(mol)
     rw = Chem.RWMol()
     for a in heavy.GetAtoms():
@@ -3447,7 +3626,6 @@ def _skeleton(mol):
 def ligand_rmsd(pose, ref):
     """RMSD de átomos pesados SIN alinear (misma referencia espacial), con simetría molecular.
     Devuelve (rmsd | None, nota)."""
-    import numpy as np
     pm, pxyz = _skeleton(pose)
     rm, rxyz = _skeleton(ref)
     if pm.GetNumAtoms() != rm.GetNumAtoms():
@@ -3474,11 +3652,6 @@ def ligand_rmsd(pose, ref):
         return None, "los grafos de la pose y la referencia no coinciden"
 
 
-# --- Ki ESTIMADA, RUNS INDEPENDIENTES Y CLÚSTERES (estilo AutoDock4) ---
-
-R_KCAL = 0.0019872041    # kcal/(mol·K)
-
-
 def ki_from_affinity(dg, temp=298.15):
     """Constante de inhibición estimada (M): Ki = exp(ΔG / RT), con ΔG en kcal/mol."""
     return math.exp(float(dg) / (R_KCAL * temp))
@@ -3495,68 +3668,6 @@ def format_ki(dg, temp=298.15):
             return f"{ki / f:.3g} {unit}"
     return f"{ki / 1e-12:.3g} pM"
 
-
-_CLUSTER_RE = re.compile(r"REMARK CLUSTER\s+(\d+)\s+(\d+)")
-_AD_EL = {"A": "C", "NA": "N", "NS": "N", "OA": "O", "OS": "O", "SA": "S", "HD": "H", "HS": "H"}
-
-
-def parse_cluster_remarks(text):
-    parts = re.split(r"^MODEL", text, flags=re.M)
-    chunks = parts[1:] if len(parts) > 1 else [text]
-    out = []
-    for c in chunks:
-        m = _CLUSTER_RE.search(c)
-        out.append((int(m.group(1)), int(m.group(2))) if m else (None, None))
-    return out
-
-
-def split_pdbqt_models(text):
-    models = re.findall(r"MODEL\s+\d+\s*\n(.*?)ENDMDL", text, flags=re.S)
-    return models if models else [text]
-
-
-def _model_heavy(block):
-    """[(elemento, x, y, z)] de los átomos pesados de un bloque PDBQT."""
-    atoms = []
-    for l in block.splitlines():
-        if l.startswith(("ATOM", "HETATM")):
-            t = l.split()[-1]
-            el = _AD_EL.get(t, t.capitalize())
-            if el.startswith("H") and len(el) == 1:
-                continue
-            atoms.append((el, float(l[30:38]), float(l[38:46]), float(l[46:54])))
-    return atoms
-
-
-def rmsd_bounds(a, b):
-    """(l.b., u.b.) de la pose `a` respecto a la referencia `b`. u.b.: átomo con átomo (mismo orden);
-    l.b.: cada átomo con el átomo más cercano del mismo elemento. Ambos en Å, solo átomos pesados."""
-    import numpy as np
-    if not a or len(a) != len(b):
-        return None, None
-    A = np.array([x[1:] for x in a])
-    B = np.array([x[1:] for x in b])
-    ub = float(np.sqrt(((A - B) ** 2).sum(axis=1).mean()))
-    tot = 0.0
-    for i, (el, *_rest) in enumerate(a):
-        idx = [j for j, y in enumerate(b) if y[0] == el] or list(range(len(b)))
-        tot += float(((B[idx] - A[i]) ** 2).sum(axis=1).min())
-    return float(np.sqrt(tot / len(a))), ub
-
-
-_VINA_WORKER = r"""
-import sys
-rec, lig, out = sys.argv[1:4]
-cx, cy, cz, sx, sy, sz = [float(x) for x in sys.argv[4:10]]
-seed, scoring = int(sys.argv[10]), sys.argv[11]
-from vina import Vina
-v = Vina(sf_name=scoring, seed=seed, cpu=1, verbosity=0)
-v.set_receptor(rec)
-v.set_ligand_from_file(lig)
-v.compute_vina_maps(center=[cx, cy, cz], box_size=[sx, sy, sz])
-v.dock(exhaustiveness=1, n_poses=1)
-v.write_poses(out, n_poses=1, overwrite=True)
-"""
 
 def pose_rows(poses, rmsds=None):
     """Filas de la tabla de poses: afinidad, Ki estimada, clúster/runs y RMSD."""
@@ -3576,9 +3687,9 @@ def pose_rows(poses, rmsds=None):
     return rows
 
 
-
-# --- EXPORTACIÓN A GROMACS ---
-
+# ==============================================================================
+# SECCION 5  PESTAÑA 5 - DINAMICA MOLECULAR CON GROMACS
+# ==============================================================================
 # Este código viaja tal cual dentro del paquete (prepare_system.py): la app y el script del usuario usan la misma lógica.
 _GMX_HELPERS = r"""
 import json
@@ -3942,14 +4053,23 @@ if __name__ == "__main__":
     main(sys.argv[1:])
 """
 
+
 _GMX_NS = {"__name__": "gmx_helpers"}
+
+
 exec(_GMX_HELPERS, _GMX_NS)
+
+
 amberize_pdb = _GMX_NS["amberize_pdb"]
+
 merge_gro = _GMX_NS["merge_gro"]
+
 normalize_ligand_itp = _GMX_NS["normalize_ligand_itp"]
+
 patch_topology = _GMX_NS["patch_topology"]
 
 GMX_AMBER_FFS = ["amber99sb-ildn", "amber99sb", "amber03", "amber99", "amber96", "amber94"]
+
 GMX_WATERS = {"tip3p": "spc216.gro", "spce": "spc216.gro", "tip4p": "tip4p.gro", "tip4pew": "tip4p.gro"}
 
 
@@ -4061,7 +4181,7 @@ gen_vel                  = no
 
 
 def mol_to_mol2_sdf(mol):
-    """Molécula RDKit con H -> (mol2, sdf, carga neta) mediante Open Babel."""
+    """Molécula RDKit con H -> (mol2, sdf, carga neta, nº de átomos) mediante Open Babel."""
     molblock = Chem.MolToMolBlock(mol)
     ob = pybel.readstring("mol", molblock)
     net = int(sum(a.formalcharge for a in ob.atoms))
@@ -4080,8 +4200,6 @@ def build_gmx_script(
     cof_charge_method="bcc",
     cof_atom_type="gaff2",
 ):
-    import re
-
     organic_cofactors = list(organic_cofactors or [])
     ions = list(ions or [])
     clean_cof_dir = (cofactors_dir or "cofactors_hpc").strip("/ ")
@@ -4374,25 +4492,35 @@ def build_gmx_readme(p, has_ligand, net_charge, changes, n_prot_atoms, lig_resna
     )
     ren = ", ".join(f"{v}×{k}" for k, v in sorted(changes.items())) or "ninguno"
 
+    # Fases y modelo descritos con los valores REALES elegidos en la interfaz
+    # (antes el texto estaba escrito a mano y no reflejaba los parámetros del usuario).
+    cof_line = (
+        "- `cofactors_hpc/`: cofactores orgánicos (p. ej. `PQQ_H.pdb` / `<MOL>.acpype/`) e iones "
+        "(p. ej. `LI2.itp`), junto con `README_COFACTORES.txt` con el recuento de copias.\n"
+    )
+
     return f"""# Entrada para GROMACS — generada por BioDock Studio
 
 ## Contenido
-- `protein_amber.pdb`: proteína con H a pH (PDB2PQR/PROPKA); residuos renombrados según su estado de protonación
-  (1×ASH, 5×HID, 4×HIE) para que `pdb2gmx` los respete.
-- `ligand_pose.mol2` / `.sdf`: ligando/cofactor (LIG) con H en su pose (coordenadas del complejo).
-- `LIG_GMX.itp`, `LIG_GMX.gro`, `posre_LIG.itp`: topología del residuo `LIG` (acpype).
-- `cofactors_hpc/`: archivos de cofactores orgánicos (p. ej. `PQQ_H.pdb` / `<MOL>.acpype/`) e iones (p. ej. `LI2.itp`), junto con `README_COFACTORES.txt` para el recuento de copias.
-- `mdp/`: ions, em, nvt, npt, md.
-- `prepare_system.py`: integra cofactores e iones (`add-cofactors`) y une ligandos (`merge`) a la proteína (solo biblioteca estándar de Python).
-- `run_gromacs.sh`: todo el flujo, reanudable y configurado para SLURM (incluye parametrización de cofactores/ligandos, montaje del sistema, simulación y post-procesado).
+- `protein_amber.pdb`: proteína con H a pH (PDB2PQR/PROPKA); residuos renombrados según su
+  estado de protonación ({ren}) para que `pdb2gmx` los respete.
+{lig_files}{cof_line}- `mdp/`: ions, em, nvt, npt, md.
+- `prepare_system.py`: integra cofactores e iones (`add-cofactors`) y une ligandos (`merge`)
+  a la proteína (solo biblioteca estándar de Python).
+- `run_gromacs.sh`: todo el flujo, reanudable y configurado para SLURM (parametrización de
+  cofactores/ligandos, montaje del sistema, simulación y post-procesado).
 
 ## Modelo
-- **Proteína**: amber99sb-ildn · **agua**: tip3p · caja dodecahedron a 1 nm · NaCl 0.15 M (+ neutralización).
-- **Cofactores e iones (`cofactors_hpc/`)**: integrados tras `pdb2gmx` (`with_cofactors.gro`) y registrados en `topol.top` según `README_COFACTORES.txt`.
-- **Ligando / cofactor (LIG)**: GAFF2 con cargas AM1-BCC (acpype), carga neta +0.
-- 300 K, 1 bar, paso 2 fs, restricciones h-bonds (LINCS), PME, cutoffs 1,0 nm.
-- Fases: minimización (5000 pasos) → NVT 100 ps → NPT 100 ps (C-rescale) →
-  producción 10 ns (Parrinello-Rahman), trayectoria cada 10 ps.
+- **Proteína**: {p['ff']} · **agua**: {p['water']} · caja {p['box']} a {p['dist']:.1f} nm ·
+  NaCl {p['conc']:.2f} M (+ neutralización).
+- **Cofactores e iones (`cofactors_hpc/`)**: integrados tras `pdb2gmx` (`with_cofactors.gro`) y
+  registrados en `topol.top` según `README_COFACTORES.txt`.
+{lig}- {p['temp']:.0f} K, {p['pres']:.1f} bar, paso {p['dt'] * 1000:.0f} fs, restricciones h-bonds (LINCS),
+  PME, cutoffs 1,0 nm.
+- Fases: minimización ({p['em_steps']} pasos) → NVT {p['nvt_ps']:.0f} ps → NPT {p['npt_ps']:.0f} ps
+  (C-rescale) → producción {p['prod_ns']:.3g} ns (Parrinello-Rahman), trayectoria cada {p['out_ps']:.0f} ps.
+- Átomos de la proteína en el PDB de entrada: {n_prot_atoms} (comprueba que no haya huecos de
+  cadena ni residuos no estándar; `pdb2gmx` avisará).
 
 ## Cómo usarlo
 ```bash
@@ -4401,17 +4529,18 @@ sbatch run_gromacs.sh
 
 # En estación de trabajo local:
 bash run_gromacs.sh
+```
 
-Requisitos en el entorno de ejecución: GROMACS ≥ 2021 (C-rescale){", acpype y AmberTools" if has_ligand else ""}.
+Requisitos del entorno de ejecución: GROMACS ≥ 2021 (C-rescale){", acpype y AmberTools" if has_ligand else ""}.
 
-Antes de producir resultados
-Revisa el sistema tras la minimización y las equilibraciones (temperatura, presión, densidad, RMSD), así como la neutralización final considerando la carga formal aportada por cofactores e iones..
-
-Átomos de la proteína en el PDB de entrada: {n_prot_atoms}. Comprueba que no haya huecos de cadena ni residuos no estándar (pdb2gmx avisará).
-
-Las cargas AM1-BCC/GAFF2 son una aproximación estándar para ligandos y cofactores orgánicos; revisa los parámetros no enlazados (sigma/epsilon) y cargas formales de iones o especies metálicas (como LI2) y el comportamiento de cofactores como PQQ o ligandos covalentes antes de dar por buenos los resultados.
-
-Una pose de docking o predicción estructural no es un estado de equilibrio: la minimización y la equilibración con restricciones sirven para relajarla antes de la producción.
+## Antes de dar por buenos los resultados
+- Revisa el sistema tras la minimización y las equilibraciones (temperatura, presión, densidad, RMSD),
+  y la neutralización final teniendo en cuenta la carga formal de cofactores e iones.
+- Las cargas AM1-BCC/GAFF2 son una aproximación estándar: revisa los parámetros no enlazados
+  (sigma/epsilon) y las cargas formales de iones o especies metálicas, así como el comportamiento
+  de cofactores como PQQ o de ligandos covalentes.
+- Una pose de docking o una predicción estructural no son un estado de equilibrio: la minimización
+  y la equilibración con restricciones sirven para relajarla antes de la producción.
 """
 
 
@@ -4435,1014 +4564,6 @@ def build_gmx_package(p, protein_pdb, ligand=None, lig_files=None, job_name="gmx
         files.update(lig_files)
     files["run_gromacs.sh"] = build_gmx_script(p, has_lig, net, job_name=job_name, ligands=ligands)
     return files, {"changes": changes, "n_prot_atoms": n_atoms, "has_ligand": has_lig, "net": net}
-
-
-def zip_bytes(files):
-    """{ruta: str|bytes} -> ZIP en memoria."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for fname, content in files.items():
-            if fname.endswith(".sh"):
-                zi = zipfile.ZipInfo(fname)
-                zi.external_attr = 0o755 << 16
-                z.writestr(zi, content)
-            else:
-                z.writestr(fname, content)
-    return buf.getvalue()
-
-
-def make_colab_notebook(cells_spec):
-    """
-    Construye un Jupyter Notebook (.ipynb, nbformat 4.5) válido para Google Colab
-    a partir de una lista de tuplas (tipo, codigo_o_markdown), donde tipo es 'code' o 'markdown'.
-    """
-    cells = []
-    for idx, (ctype, text) in enumerate(cells_spec):
-        lines = [line + "\n" for line in text.rstrip("\n").splitlines()]
-        if lines:
-            lines[-1] = lines[-1].rstrip("\n")
-        cell = {
-            "cell_type": ctype,
-            "id": f"biodock_{idx:03d}",
-            "metadata": {},
-            "source": lines,
-        }
-        if ctype == "code":
-            cell["execution_count"] = None
-            cell["outputs"] = []
-        cells.append(cell)
-
-    nb = {
-        "nbformat": 4,
-        "nbformat_minor": 5,
-        "metadata": {
-            "colab": {
-                "provenance": [],
-                "gpuType": "T4"
-            },
-            "kernelspec": {
-                "name": "python3",
-                "display_name": "Python 3"
-            },
-            "language_info": {
-                "name": "python"
-            }
-        },
-        "cells": cells
-    }
-    return json.dumps(nb, indent=2, ensure_ascii=False)
-
-
-def build_boltz_colab_notebook(protein_tag, boltz_yaml):
-    """Genera un cuaderno .ipynb autocontenido para ejecutar Boltz-2 en Google Colab con GPU."""
-    cells = [
-        ("markdown", f"# 🧬 Predicción Biomolecular con Boltz-2 — BioDock Studio\n"
-                     f"**Trabajo:** `{protein_tag}`\n\n"
-                     f"### Instrucciones rápidas en Google Colab:\n"
-                     f"1. Ve al menú **Entorno de ejecución → Cambiar tipo de entorno de ejecución** y selecciona **GPU T4** (o superior).\n"
-                     f"2. Pulsa **Entorno de ejecución → Ejecutar todas** (`Ctrl+F9`).\n"
-                     f"3. Al finalizar, se descargará `{protein_tag}_boltz_results.zip` listo para auditarlo en la Pestaña 1 (*Auditor de Confianza IA*) de **BioDock Studio**."),
-        ("code", "# 1. Verificar GPU asignada en Colab\n"
-                 "!nvidia-smi"),
-        ("code", "# 2. Instalar Boltz-2 en entorno aislado Python 3.12 con uv (~1 min)\n"
-                 "!pip install -q uv\n"
-                 "!uv venv /opt/boltz_env --python 3.12 && uv pip install --python /opt/boltz_env/bin/python boltz"),
-        ("code", f"# 3. Escribir configuración YAML generada por BioDock Studio\n"
-                 f"yaml_content = {boltz_yaml!r}\n\n"
-                 f"with open('{protein_tag}.yaml', 'w', encoding='utf-8') as f:\n"
-                 f"    f.write(yaml_content)\n\n"
-                 f"print('Archivo {protein_tag}.yaml guardado correctamente:')\n"
-                 f"print(yaml_content)"),
-        ("code", f"# 4. Ejecutar predicción con Boltz-2 (usando servidor MSA remoto)\n"
-                 f"!/opt/boltz_env/bin/boltz predict {protein_tag}.yaml \\\n"
-                 f"    --accelerator gpu \\\n"
-                 f"    --devices 1 \\\n"
-                 f"    --use_msa_server \\\n"
-                 f"    --out_dir ./out"),
-        ("code", f"# 5. Empaquetar y descargar resultados (.cif, confidence_*.json, affinity_*.json)\n"
-                 f"import shutil\n"
-                 f"from pathlib import Path\n\n"
-                 f"zip_base = '{protein_tag}_boltz_results'\n"
-                 f"if Path('./out').exists():\n"
-                 f"    shutil.make_archive(zip_base, 'zip', './out')\n"
-                 f"    print(f'Paquete generado: {{zip_base}}.zip')\n"
-                 f"    try:\n"
-                 f"        from google.colab import files\n"
-                 f"        files.download(f'{{zip_base}}.zip')\n"
-                 f"    except ImportError:\n"
-                 f"        print('Descarga el archivo desde el panel de archivos de la izquierda.')\n"
-                 f"else:\n"
-                 f"    print('Error: No se encontró la carpeta ./out. Revisa la salida del paso 4.')")
-    ]
-    return make_colab_notebook(cells)
-
-
-
-# --- EXPORTACIÓN A OPENMM ---
-
-OPENMM_WATERS = {
-    "tip3p": "amber14/tip3p.xml",
-    "spce": "amber14/spce.xml",
-    "tip4pew": "amber14/tip4pew.xml",
-}
-
-
-def build_openmm_script(p, has_ligand):
-    """Genera el script en Python para ejecutar la simulación con OpenMM con protocolo análogo a GROMACS
-    (Minimización -> NVT con posres -> NPT con posres -> Producción) y post-procesado a .xvg + dry."""
-    ff_xml = f"{p['ff']}.xml"
-    water_xml = OPENMM_WATERS.get(p["water"], "amber14/tip3p.xml")
-    box_shape = "dodecahedron" if p["box"] == "dodecahedron" else "cube"
-
-    if has_ligand:
-        lig_imports = (
-            "from openff.toolkit import Molecule\n"
-            "from openmmforcefields.generators import SystemGenerator\n"
-        )
-        setup_block = f"""print("==> 1/6 Cargando proteína, ligando y campos de fuerzas ({ff_xml} + OpenFF 2.1.0)...")
-pdb = PDBFile('protein_amber.pdb')
-off_mol = Molecule.from_file('ligand.sdf', allow_undefined_stereo=True)
-
-system_generator = SystemGenerator(
-    forcefields=['{ff_xml}', '{water_xml}'],
-    small_molecule_forcefield='openff-2.1.0',
-    molecules=[off_mol],
-    forcefield_kwargs={{
-        'constraints': HBonds,
-    }},
-    periodic_forcefield_kwargs={{
-        'nonbondedMethod': PME,
-        'nonbondedCutoff': 1.0 * unit.nanometers,
-    }}
-)
-
-modeller = Modeller(pdb.topology, pdb.positions)
-lig_top = off_mol.to_topology().to_openmm()
-lig_pos = off_mol.conformers[0].to_openmm()
-# Asegurar nombre de residuo 'LIG' para análisis análogo a GROMACS
-for res in lig_top.residues():
-    res.name = 'LIG'
-modeller.add(lig_top, lig_pos)
-
-print("==> 2/6 Solvatando y añadiendo iones en caja {box_shape} (padding={p['dist']} nm, NaCl={p['conc']} M)...")
-modeller.addSolvent(
-    system_generator.forcefield,
-    model='{p["water"]}',
-    boxShape='{box_shape}',
-    padding={p['dist']} * unit.nanometer,
-    ionicStrength={p['conc']} * unit.molar,
-    positiveIon='Na+',
-    negativeIon='Cl-'
-)
-system = system_generator.create_system(modeller.topology, molecules=[off_mol])
-"""
-    else:
-        lig_imports = ""
-        setup_block = f"""print("==> 1/6 Cargando estructura y campo de fuerzas ({ff_xml} + {water_xml})...")
-forcefield = ForceField('{ff_xml}', '{water_xml}')
-pdb = PDBFile('protein_amber.pdb')
-modeller = Modeller(pdb.topology, pdb.positions)
-
-print("==> 2/6 Solvatando y añadiendo iones en caja {box_shape} (padding={p['dist']} nm, NaCl={p['conc']} M)...")
-modeller.addSolvent(
-    forcefield,
-    model='{p["water"]}',
-    boxShape='{box_shape}',
-    padding={p['dist']} * unit.nanometer,
-    ionicStrength={p['conc']} * unit.molar,
-    positiveIon='Na+',
-    negativeIon='Cl-'
-)
-system = forcefield.createSystem(
-    modeller.topology,
-    nonbondedMethod=PME,
-    nonbondedCutoff=1.0 * unit.nanometers,
-    constraints=HBonds
-)
-"""
-
-    steps_nvt = max(int(round(p['nvt_ps'] / p['dt'])), 1)
-    steps_npt = max(int(round(p.get('npt_ps', p['nvt_ps']) / p['dt'])), 1)
-    steps_p = max(int(round(p['prod_ns'] * 1000.0 / p['dt'])), 1)
-    steps_o = max(int(round(p['out_ps'] / p['dt'])), 1)
-
-    return f"""# -*- coding: utf-8 -*-
-\"\"\"
-Script de Dinámica Molecular generado por BioDock Studio para OpenMM.
-Protocolo equivalente a GROMACS:
-  1. Solvatación + neutralización ({p['conc']} M NaCl)
-  2. Minimización de energía
-  3. Equilibración NVT ({p['nvt_ps']} ps) con restricciones de posición (k = 1000 kJ/mol/nm²)
-  4. Equilibración NPT ({p.get('npt_ps', p['nvt_ps'])} ps) con restricciones de posición + Baróstato Monte Carlo
-  5. Producción NPT ({p['prod_ns']} ns) libre + post-procesado (.dcd, .xtc sin agua, .xvg)
-\"\"\"
-import os
-import sys
-import numpy as np
-from openmm import *
-from openmm.app import *
-from openmm import unit
-{lig_imports}
-{setup_block}
-# Guardar sistema solvatado inicial (equivalente a solv_ions.gro)
-with open('solv_ions.pdb', 'w') as f:
-    PDBFile.writeFile(modeller.topology, modeller.positions, f)
-
-# Añadir fuerza de restricciones de posición (equivalente a define = -DPOSRES en GROMACS, k = 1000 kJ/mol/nm²)
-posres = CustomExternalForce("0.5 * k * periodicdistance(x, y, z, x0, y0, z0)^2")
-posres.addGlobalParameter("k", 1000.0 * unit.kilojoules_per_mole / unit.nanometer**2)
-posres.addPerParticleParameter("x0")
-posres.addPerParticleParameter("y0")
-posres.addPerParticleParameter("z0")
-
-water_resnames = {{'HOH', 'WAT', 'SOL', 'TIP3', 'NA', 'CL', 'Na+', 'Cl-'}}
-pos_nm = modeller.positions.value_in_unit(unit.nanometer)
-restrained_count = 0
-for atom in modeller.topology.atoms():
-    if atom.element is not None and atom.element.symbol != 'H' and atom.residue.name not in water_resnames:
-        xyz = pos_nm[atom.index]
-        posres.addParticle(atom.index, [float(xyz[0]), float(xyz[1]), float(xyz[2])])
-        restrained_count += 1
-posres_idx = system.addForce(posres)
-print(f"    Átomos pesados con restricciones posicionales en equilibración: {{restrained_count}}")
-
-integrator = LangevinMiddleIntegrator(
-    {p['temp']} * unit.kelvin,
-    1.0 / unit.picosecond,
-    {p['dt']} * unit.picoseconds
-)
-
-try:
-    platform = Platform.getPlatformByName('CUDA')
-    properties = {{'Precision': 'mixed'}}
-except Exception:
-    try:
-        platform = Platform.getPlatformByName('OpenCL')
-        properties = {{}}
-    except Exception:
-        platform = Platform.getPlatformByName('CPU')
-        properties = {{}}
-
-print("==> Ejecutando en plataforma: " + platform.getName())
-simulation = Simulation(modeller.topology, system, integrator, platform, properties)
-simulation.context.setPositions(modeller.positions)
-
-print("==> 3/6 Minimización de energía (maxIterations={p['em_steps']})...")
-simulation.minimizeEnergy(maxIterations={p['em_steps']})
-em_pos = simulation.context.getState(getPositions=True).getPositions()
-with open('em.pdb', 'w') as f:
-    PDBFile.writeFile(simulation.topology, em_pos, f)
-
-print("==> 4/6 Equilibración NVT con restricciones ({p['nvt_ps']} ps a {p['temp']} K)...")
-simulation.context.setVelocitiesToTemperature({p['temp']} * unit.kelvin)
-simulation.reporters.append(StateDataReporter(
-    'nvt_scalars.csv', 500, step=True, time=True, potentialEnergy=True, temperature=True, speed=True
-))
-simulation.step({steps_nvt})
-simulation.reporters.clear()
-
-print("==> 5/6 Equilibración NPT con restricciones ({p.get('npt_ps', p['nvt_ps'])} ps a {p['pres']} bar)...")
-barostat = MonteCarloBarostat({p['pres']} * unit.bar, {p['temp']} * unit.kelvin, 25)
-system.addForce(barostat)
-simulation.context.reinitialize(preserveState=True)
-simulation.reporters.append(StateDataReporter(
-    'npt_scalars.csv', 500, step=True, time=True, potentialEnergy=True, temperature=True, density=True, speed=True
-))
-simulation.step({steps_npt})
-simulation.reporters.clear()
-
-# Liberar restricciones de posición para la producción (equivalente a md.mdp sin -DPOSRES)
-simulation.context.setParameter("k", 0.0)
-system.removeForce(posres_idx)
-simulation.context.reinitialize(preserveState=True)
-
-print("==> 6/6 Producción NPT libre ({p['prod_ns']} ns)...")
-steps_prod = {steps_p}
-steps_out = {steps_o}
-
-simulation.reporters.append(DCDReporter('md.dcd', steps_out, enforcePeriodicBox=True))
-simulation.reporters.append(CheckpointReporter('md.chk', steps_out * 10))
-simulation.reporters.append(StateDataReporter(
-    'md_scalars.csv', steps_out, step=True, time=True, potentialEnergy=True,
-    kineticEnergy=True, totalEnergy=True, temperature=True, volume=True, density=True, speed=True
-))
-simulation.reporters.append(StateDataReporter(
-    sys.stdout, max(steps_prod // 20, steps_out), step=True, time=True,
-    temperature=True, density=True, speed=True, remainingTime=True, totalSteps=steps_prod
-))
-
-simulation.step(steps_prod)
-final_pos = simulation.context.getState(getPositions=True, enforcePeriodicBox=True).getPositions()
-with open('md_final.pdb', 'w') as f:
-    PDBFile.writeFile(simulation.topology, final_pos, f)
-
-# --- Post-procesado automático equivalente a trjconv / rms / rmsf / gyrate / hbond ---
-print("==> Post-procesando trayectoria (PBC, md_dry.pdb/.xtc y métricas .xvg para BioDock Studio)...")
-try:
-    import mdtraj as md
-
-    traj = md.load('md.dcd', top='em.pdb')
-    # Centrar moléculas en la caja periódica
-    traj.image_molecules(inplace=True)
-
-    # Guardar versión ligera sin agua ni iones para PyMOL (md_dry.pdb + md_dry.xtc)
-    dry_idx = traj.topology.select("not water and not (name Na or name Cl or resname NA or resname CL or resname HOH or resname WAT)")
-    traj_dry = traj.atom_slice(dry_idx)
-    traj_dry[0].save_pdb('md_dry.pdb')
-    traj_dry.save_xtc('md_dry.xtc')
-
-    time_ns = np.arange(traj.n_frames) * ({p['out_ps']} / 1000.0)
-
-    def write_xvg(filename, title, xlabel, ylabel, x_vals, y_vals, legend="Serie 1"):
-        with open(filename, 'w') as fh:
-            fh.write(f'# Generado por BioDock Studio (OpenMM -> MDTraj)\\n')
-            fh.write(f'@    title "{{title}}"\\n')
-            fh.write(f'@    xaxis  label "{{xlabel}}"\\n')
-            fh.write(f'@    yaxis  label "{{ylabel}}"\\n')
-            fh.write(f'@    s0 legend "{{legend}}"\\n')
-            for xv, yv in zip(x_vals, y_vals):
-                fh.write(f"{{xv:12.6f}} {{yv:12.6f}}\\n")
-
-    # 1. RMSD Backbone proteína (nm)
-    bb_idx = traj_dry.topology.select("protein and backbone")
-    if len(bb_idx) > 0:
-        rmsd_prot = md.rmsd(traj_dry, traj_dry, frame=0, atom_indices=bb_idx)
-        write_xvg('rmsd_protein.xvg', 'RMSD Backbone (OpenMM)', 'Time (ns)', 'RMSD (nm)', time_ns, rmsd_prot, 'Backbone')
-
-    # 2. RMSF C-alpha por residuo (nm)
-    ca_idx = traj_dry.topology.select("protein and name CA")
-    if len(ca_idx) > 0:
-        traj_aligned = traj_dry.superpose(traj_dry, frame=0, atom_indices=bb_idx if len(bb_idx) > 0 else ca_idx)
-        rmsf_vals = md.rmsf(traj_aligned, traj_aligned, frame=0, atom_indices=ca_idx)
-        res_nums = [traj_dry.topology.atom(i).residue.resSeq for i in ca_idx]
-        write_xvg('rmsf.xvg', 'RMS Fluctuation C-alpha (OpenMM)', 'Residue', 'RMSF (nm)', res_nums, rmsf_vals, 'C-alpha')
-
-    # 3. Radio de giro de la proteína (nm)
-    prot_idx = traj_dry.topology.select("protein")
-    if len(prot_idx) > 0:
-        rg_vals = md.compute_rg(traj_dry.atom_slice(prot_idx))
-        write_xvg('gyrate.xvg', 'Radius of Gyration (OpenMM)', 'Time (ns)', 'Rg (nm)', time_ns, rg_vals, 'Protein')
-
-    # 4. RMSD del ligando alineado sobre el backbone y puentes de hidrógeno
-    lig_idx = traj_dry.topology.select("resname LIG and not element H")
-    if len(lig_idx) > 0 and len(bb_idx) > 0:
-        traj_fit = traj_dry.superpose(traj_dry, frame=0, atom_indices=bb_idx)
-        ref_xyz = traj_fit.xyz[0, lig_idx, :]
-        cur_xyz = traj_fit.xyz[:, lig_idx, :]
-        rmsd_lig = np.sqrt(np.mean(np.sum((cur_xyz - ref_xyz) ** 2, axis=2), axis=1))
-        write_xvg('rmsd_ligand.xvg', 'RMSD Ligand after Backbone Fit (OpenMM)', 'Time (ns)', 'RMSD (nm)', time_ns, rmsd_lig, 'LIG')
-
-        hbonds = md.baker_hubbard(traj_dry, periodic=False)
-        prot_set = set(prot_idx)
-        lig_all_set = set(traj_dry.topology.select("resname LIG"))
-        hb_counts = []
-        for frame_i in range(traj_dry.n_frames):
-            # Recalcular puentes H por frame entre proteína y ligando
-            fh_hb = md.baker_hubbard(traj_dry[frame_i], periodic=False)
-            cnt = sum(
-                1 for d, h, a in fh_hb
-                if (d in prot_set and a in lig_all_set) or (d in lig_all_set and a in prot_set)
-            )
-            hb_counts.append(cnt)
-        write_xvg('hbond.xvg', 'Hydrogen Bonds Protein-Ligand (OpenMM)', 'Time (ns)', 'Number', time_ns, hb_counts, 'Protein-LIG')
-
-    print("Post-procesado completado: md_dry.pdb, md_dry.xtc y *.xvg generados.")
-except ImportError:
-    print("AVISO: mdtraj no está instalado en md_env (conda install -c conda-forge mdtraj). "
-          "Se omitió la generación automática de md_dry.xtc y *.xvg.")
-except Exception as e:
-    print(f"AVISO en post-procesado: {{e}}")
-
-print("¡Simulación OpenMM finalizada!")
-"""
-
-def build_openmm_slurm(job_name="openmm_md", partition=""):
-    """Genera el script SLURM optimizado para nodos GPU usando /scratch."""
-    part_line = f"#SBATCH --partition={partition}\n" if partition else ""
-    return f"""#!/usr/bin/env bash
-#SBATCH --job-name={job_name}
-{part_line}#SBATCH --output=openmm_%j.out
-#SBATCH --error=openmm_%j.err
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --gres=gpu:1
-#SBATCH --time=24:00:00
-
-if [ -n "${{SLURM_JOB_ID:-}}" ]; then
-  module purge
-  module load anaconda/anaconda3-26
-  module load cuda/cuda-12.2
-  eval "$(conda shell.bash hook)"
-  conda activate md_env
-fi
-
-set -euo pipefail
-export OPENMM_CPU_THREADS=${{SLURM_CPUS_PER_TASK:-8}}
-
-echo "Host: $(hostname) | Fecha: $(date)"
-nvidia-smi || true
-
-# Ejecutar en disco rápido /scratch si existe en el nodo
-if [ -n "${{SLURM_JOB_ID:-}}" ] && [ -d "/scratch" ]; then
-  export SCRATCH_DIR="/scratch/${{USER}}/${{SLURM_JOB_ID}}"
-  mkdir -p "${{SCRATCH_DIR}}"
-  cp -p "${{SLURM_SUBMIT_DIR}}"/* "${{SCRATCH_DIR}}/"
-  cd "${{SCRATCH_DIR}}"
-
-  trap 'cp -av "${{SCRATCH_DIR}}"/* "${{SLURM_SUBMIT_DIR}}/" 2>/dev/null || true; cd "${{SLURM_SUBMIT_DIR}}"; rm -rf "${{SCRATCH_DIR}}"' EXIT
-fi
-
-python3 -u run_openmm.py
-"""
-
-
-def build_openmm_colab_notebook(job_name="openmm_md", has_ligand=False):
-    """Genera un cuaderno .ipynb listo para ejecutar el paquete OpenMM en Google Colab con GPU."""
-    pkg_list = (
-        "python=3.11 'openmm<8.3' 'cuda-version=12.4' openmmforcefields openff-toolkit ambertools mdtraj importlib_resources"
-        if has_ligand
-        else "python=3.11 'openmm<8.3' 'cuda-version=12.4' mdtraj"
-    )
-    cells = [
-        ("markdown", f"# ⚡ Dinámica Molecular con OpenMM — BioDock Studio\n"
-                     f"**Simulación:** `{job_name}`\n\n"
-                     f"### Cómo ejecutar este cuaderno en Google Colab:\n"
-                     f"1. Activa la aceleración por hardware: **Entorno de ejecución → Cambiar tipo de entorno de ejecución → GPU T4**.\n"
-                     f"2. Ejecuta las celdas en orden (**1 → 2 → 3 → 4**). No es necesario reiniciar el kernel.\n"
-                     f"   * *Nota:* Si ya subiste el archivo `.zip` al panel de archivos de Colab, la Celda 2 lo descomprimirá automáticamente; si no, te pedirá subirlo."),
-        ("code", f"# 1. Instalar Micromamba + entorno aislado Python 3.11 con OpenMM (CUDA) y MDTraj\n"
-                 f"!curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C /usr/local/bin --strip-components=1 bin/micromamba\n"
-                 f"!micromamba create -y -n md_env -c conda-forge {pkg_list}\n"
-                 f"!nvidia-smi"),
-        ("code", "# 2. Comprobar archivos del paquete (descomprimir .zip existente o pedir subida)\n"
-                 "import glob, os, zipfile\n\n"
-                 "if not os.path.exists('run_openmm.py'):\n"
-                 "    existing_zips = [z for z in sorted(glob.glob('*.zip')) if not z.endswith('_resultados_md.zip')]\n"
-                 "    if existing_zips:\n"
-                 "        for fname in existing_zips:\n"
-                 "            with zipfile.ZipFile(fname, 'r') as zf:\n"
-                 "                zf.extractall('.')\n"
-                 "            print(f'Extraído automáticamente: {fname}')\n"
-                 "    if not os.path.exists('run_openmm.py'):\n"
-                 "        from google.colab import files\n"
-                 "        print('Sube el archivo .zip descargado desde la pestaña OpenMM de BioDock Studio:')\n"
-                 "        uploaded = files.upload()\n"
-                 "        for fname in uploaded:\n"
-                 "            if fname.endswith('.zip'):\n"
-                 "                with zipfile.ZipFile(fname, 'r') as zf:\n"
-                 "                    zf.extractall('.')\n"
-                 "                print(f'Extraído: {fname}')\n"
-                 "else:\n"
-                 "    print('Archivos de entrada detectados en el directorio actual.')"),
-        ("code", "# 3. Ejecutar simulación de Dinámica Molecular y post-procesado (.xvg + dry)\n"
-                 "!MPLBACKEND=Agg micromamba run -n md_env python -u run_openmm.py"),
-        ("code", f"# 4. Empaquetar y descargar trayectorias ligeras y métricas .xvg\n"
-                 f"import glob, zipfile\n\n"
-                 f"out_zip = '{job_name}_resultados_md.zip'\n"
-                 f"patterns = ['*.xvg', 'md_dry.pdb', 'md_dry.xtc', 'md_final.pdb', '*_scalars.csv']\n"
-                 f"to_pack = []\n"
-                 f"for pat in patterns:\n"
-                 f"    to_pack.extend(glob.glob(pat))\n\n"
-                 f"with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
-                 f"    for f in sorted(set(to_pack)):\n"
-                 f"        zf.write(f)\n"
-                 f"        print('Añadido:', f)\n\n"
-                 f"try:\n"
-                 f"    from google.colab import files\n"
-                 f"    files.download(out_zip)\n"
-                 f"except ImportError:\n"
-                 f"    print(f'Resultados guardados en {{out_zip}}')")
-    ]
-    return make_colab_notebook(cells)
-
-
-def build_openmm_package(p, protein_pdb, ligand_sdf=None, job_name="openmm_md"):
-    """Crea el diccionario de archivos para el paquete descargable de OpenMM."""
-    prot_lines = [l for l in protein_pdb.splitlines() if l.startswith(("ATOM", "HETATM", "TER"))]
-    prot_txt, _ = amberize_pdb("\n".join(prot_lines) + "\nEND\n")
-    has_ligand = bool(ligand_sdf and ligand_sdf.strip())
-
-    lig_req = (
-        "\n- `ligand.sdf`: Coordenadas 3D y topología química del ligando (con hidrógenos).\n"
-        "- Paquetes adicionales para ligando: `conda install -c conda-forge openmmforcefields openff-toolkit`\n"
-        if has_ligand else ""
-    )
-
-    readme_text = f"""# Entrada para OpenMM — Generado por BioDock Studio
-
-## Contenido
-- `protein_amber.pdb`: Estructura proteica preparada.
-- `run_openmm.py`: Script de ejecución en Python.
-- `run_openmm.sh`: Script de envío a cola SLURM (GPU).{lig_req}
-
-## Ejecución
-```bash
-# En clúster SLURM:
-sbatch run_openmm.sh
-
-# En estación de trabajo local:
-python3 run_openmm.py
-```
-
-Requisitos: OpenMM (conda install -c conda-forge openmm openmmforcefields openff-toolkit ambertools mdtraj)
-"""
-
-    files = {
-        "protein_amber.pdb": prot_txt,
-        "run_openmm.py": build_openmm_script(p, has_ligand),
-        "run_openmm.sh": build_openmm_slurm(job_name=job_name, partition=p.get("partition", "")),
-        f"{job_name}_Colab.ipynb": build_openmm_colab_notebook(job_name=job_name, has_ligand=has_ligand),
-        "README.md": readme_text,
-    }
-    if has_ligand:
-        files["ligand.sdf"] = ligand_sdf
-    return files
-
-
-# --- ANÁLISIS DE TRAYECTORIAS GROMACS / OpenMM (.xvg) ---
-
-def parse_xvg(text):
-    """Lee un archivo .xvg de GROMACS/Grace y extrae metadatos, leyendas y columnas numéricas."""
-    import numpy as np
-    title = "Trayectoria GROMACS"
-    xlabel = "Tiempo / Residuo"
-    ylabel = "Valor"
-    legends = {}
-    rows = []
-
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        if s.startswith("@"):
-            m_title = re.search(r'@\s+title\s+"([^"]*)"', s)
-            if m_title:
-                title = m_title.group(1)
-                continue
-            m_xlab = re.search(r'@\s+xaxis\s+label\s+"([^"]*)"', s)
-            if m_xlab:
-                xlabel = m_xlab.group(1)
-                continue
-            m_ylab = re.search(r'@\s+yaxis\s+label\s+"([^"]*)"', s)
-            if m_ylab:
-                ylabel = m_ylab.group(1)
-                continue
-            m_leg = re.search(r'@\s+s(\d+)\s+legend\s+"([^"]*)"', s)
-            if m_leg:
-                legends[int(m_leg.group(1))] = m_leg.group(2)
-                continue
-            continue
-        parts = s.split()
-        try:
-            rows.append([float(v) for v in parts])
-        except ValueError:
-            continue
-
-    if not rows:
-        raise ValueError("El archivo .xvg no contiene datos numéricos válidos.")
-
-    arr = np.array(rows, dtype=float)
-    n_series = arr.shape[1] - 1
-    series_names = [legends.get(i, f"Serie {i + 1}") for i in range(n_series)]
-    return {
-        "title": title,
-        "xlabel": xlabel,
-        "ylabel": ylabel,
-        "x": arr[:, 0],
-        "y": arr[:, 1:],
-        "series": series_names,
-    }
-
-
-def render_xvg_figure(parsed, x_min, x_max, dark=True, show_window=True, smooth_win=1):
-    """Genera una figura Matplotlib lista para publicación a partir de datos .xvg."""
-    import numpy as np
-    import matplotlib.pyplot as plt
-
-    bg = "#0a0c10" if dark else "#ffffff"
-    fg = "#e8eaed" if dark else "#111111"
-    grid_col = "#1e2430" if dark else "#e5e7eb"
-    palette = ["#19e3c5", "#4d7cff", "#ff4fd8", "#ff9f43", "#ffd166", "#ff4b5c", "#a78bfa"]
-
-    fig, ax = plt.subplots(figsize=(9, 4.4), dpi=160)
-    fig.patch.set_facecolor(bg)
-    ax.set_facecolor(bg)
-
-    x = parsed["x"]
-    y_mat = parsed["y"]
-    mask = (x >= x_min) & (x <= x_max)
-
-    if show_window and np.any(mask):
-        ax.axvspan(x_min, x_max, color="#19e3c5" if dark else "#0d9488", alpha=0.10,
-                   label="Ventana estacionaria")
-
-    for idx, sname in enumerate(parsed["series"]):
-        col = palette[idx % len(palette)]
-        y_col = y_mat[:, idx]
-        if smooth_win > 1 and len(y_col) >= smooth_win:
-            ax.plot(x, y_col, color=col, alpha=0.22, linewidth=0.8)
-            kernel = np.ones(smooth_win) / smooth_win
-            y_plot = np.convolve(y_col, kernel, mode="same")
-            lbl = f"{sname} (media móvil {smooth_win})"
-        else:
-            y_plot = y_col
-            lbl = sname
-
-        if np.any(mask):
-            mean_val = float(np.mean(y_col[mask]))
-            std_val = float(np.std(y_col[mask]))
-            lbl = f"{lbl} [{mean_val:.3f} ± {std_val:.3f}]"
-
-        ax.plot(x, y_plot, color=col, linewidth=1.6, label=lbl)
-
-    ax.set_title(parsed["title"], color=fg, fontsize=12, fontweight="bold", pad=10)
-    ax.set_xlabel(parsed["xlabel"], color=fg, fontsize=10)
-    ax.set_ylabel(parsed["ylabel"], color=fg, fontsize=10)
-    ax.tick_params(colors=fg, labelsize=9)
-    for spine in ax.spines.values():
-        spine.set_color(grid_col)
-    ax.grid(True, linestyle="--", linewidth=0.6, color=grid_col, alpha=0.8)
-    leg = ax.legend(frameon=True, facecolor=bg, edgecolor=grid_col, fontsize=8.5, loc="best")
-    for text in leg.get_texts():
-        text.set_color(fg)
-    fig.tight_layout()
-    return fig
-
-# ==============================================================================
-# 2. ESTILOS CSS Y DICCIONARIOS GLOBALES
-# ==============================================================================
-st.markdown(
-    """
-<style>
-:root { --bg:#000000; --panel:#0a0c10; --border:#1e2430; --accent:#19e3c5;
-        --accent2:#4d7cff; --text:#e8eaed; --muted:#c0c7d0; }
-
-html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"],
-[data-testid="stToolbar"], [data-testid="stSidebar"] { background-color: var(--bg) !important; color: var(--text); }
-
-.block-container { padding-top: 2rem; max-width: 1500px; }
-
-h1 { background: linear-gradient(90deg, #19e3c5, #4d7cff, #b06bff);
-     -webkit-background-clip: text; -webkit-text-fill-color: transparent; font-weight: 800; }
-h2, h3, h4, h5 { color: #ffffff !important; }
-p, li, label, span, .stMarkdown, [data-testid="stCaptionContainer"] { color: var(--text); }
-[data-testid="stCaptionContainer"] * { color: var(--muted) !important; }
-hr { border-color: var(--border) !important; }
-
-/* Contenedores con borde */
-[data-testid="stVerticalBlockBorderWrapper"] { border-color: var(--border) !important; border-radius: 14px; }
-
-/* Métricas */
-[data-testid="stMetric"] { background: var(--panel); border: 1px solid var(--border);
-                           border-radius: 12px; padding: 12px 16px; }
-[data-testid="stMetricLabel"] * { color: var(--muted) !important; }
-[data-testid="stMetricValue"] { color: var(--accent) !important; }
-
-/* Botones */
-.stButton > button, .stDownloadButton > button {
-    border-radius: 10px !important; 
-    border: 1px solid #3a445d !important; 
-    background: #0f131b !important; 
-    color: var(--text) !important; 
-}
-
-.stButton > button:hover, .stDownloadButton > button:hover {
-    border-color: var(--accent) !important; 
-    color: var(--accent) !important; 
-}
-
-/* Desplegables flotantes */
-div[data-baseweb="popover"] ul, div[data-baseweb="popover"] > div { 
-    background-color: var(--panel) !important; 
-    border: 1px solid #3a445d !important;
-}
-
-span[data-baseweb="tag"] { 
-    background-color: #0f2f36 !important; 
-    color: var(--accent) !important; 
-}
-
-/* Inputs */
-div[data-baseweb="select"] > div, 
-div[data-baseweb="input"] > div, 
-textarea,
-[data-testid="stFileUploaderDropzone"] { 
-    background-color: var(--panel) !important;
-    border: 1px solid #3a445d !important; 
-    color: #ffffff !important; 
-}
-
-input, textarea, div[data-baseweb="select"] span {
-    color: #ffffff !important;
-}
-
-input::placeholder, textarea::placeholder {
-    color: #9ca3af !important; 
-}
-
-/* Pestañas */
-button[data-baseweb="tab"] { color: var(--muted); background: transparent; }
-button[data-baseweb="tab"][aria-selected="true"] { color: var(--accent); }
-div[data-baseweb="tab-highlight"] { background-color: var(--accent) !important; }
-div[data-baseweb="tab-border"] { background-color: var(--border) !important; }
-
-/* Código / secuencia */
-[data-testid="stCode"] pre, [data-testid="stCode"] code { background: var(--panel) !important; color: #b8f5e8 !important; }
-[data-testid="stAlert"] { background: var(--panel); border: 1px solid var(--border); }
-</style>
-""",
-    unsafe_allow_html=True,
-)
-
-AA_3TO1 = {
-    'ALA': 'A', 'CYS': 'C', 'ASP': 'D', 'GLU': 'E', 'PHE': 'F',
-    'GLY': 'G', 'HIS': 'H', 'ILE': 'I', 'LYS': 'K', 'LEU': 'L',
-    'MET': 'M', 'ASN': 'N', 'PRO': 'P', 'GLN': 'Q', 'ARG': 'R',
-    'SER': 'S', 'THR': 'T', 'VAL': 'V', 'TRP': 'W', 'TYR': 'Y',
-    'MSE': 'M',
-}
-WATER_NAMES = {"HOH", "WAT", "DOD", "H2O"}
-COMMON_IONS = {"NA", "CL", "K", "MG", "ZN", "CA", "FE", "CU", "MN", "SO4", "PO4", "EDTA"}
-
-
-BIODOCK_USER_GUIDE_MD = """# 📘 Guía Rápida de Usuario — BioDock Studio
-
-**BioDock Studio** es una plataforma integral para inspeccionar estructuras biomoleculares, preparar cálculos de predicción con IA, docking molecular y dinámica molecular, y analizar sus resultados (tanto en PC local / Google Colab como en clústeres HPC con SLURM).
-
----
-
-## 🗺️ Mapa de las 7 pestañas
-
-### 1. 👁️ Visor 3D & Preparación
-* **Carga de estructuras:**
-  * **Código PDB (RCSB):** Descarga directa por código de 4 caracteres (ej. `1HSG`).
-  * **Archivo local (`.pdb` / `.cif`):** Carga estructuras propias o modelos generados por IA.
-  * **Secuencia de aminoácidos (HPC / Colab):** Genera archivos `.yaml` multi-entidad (proteínas + ligandos SMILES), `.fasta`, scripts SLURM y cuadernos de Google Colab para **Boltz-2**, **AlphaFold2** y **Rosetta**.
-  * **Auditor de Confianza IA:** Evalúa modelos de **Boltz-2 / AlphaFold 3** (`.cif`/`.pdb` + `confidence_*.json` + `affinity_*.json`), mostrando `pTM`, `ipTM`, `pLDDT`, $\Delta G$ e $\text{IC}_{50}$ estimada, y permite cargar el modelo como estructura activa.
-* **Limpieza y filtrado:** Selección de cadenas, eliminación de aguas (`HOH`) e iones, y retención selectiva de cofactores esenciales (ej. `NAP`, `HEM`, `ZN`) para mantenerlos fijos en el receptor.
-* **Visor 3D e interacciones:** Representaciones *Cartoon*, superficie, bolsillo de unión, detección de interacciones con **PLIP** (puentes de H, hidrofóbicos, $\pi$-stacking, puentes salinos...), mapa 2D y exportación a **PNG**, **ChimeraX (`.cxc`)** y **PyMOL (`.pse`/`.pml`)**.
-
-### 2. 📊 Propiedades Fisicoquímicas & Secuencia
-* **Metadatos RCSB:** Método experimental, resolución, organismo, sistema de expresión y detección automática de proteínas de membrana.
-* **Análisis de secuencia:** Peso molecular, punto isoeléctrico ($pI$), índice de inestabilidad, aromaticidad, porcentaje de hélice $\alpha$ / lámina $\beta$ y exportación a **FASTA**.
-
-### 3. 🧪 Preparación Docking (Vina)
-* **Preparación del ligando:** Protonación a pH fisiológico, asignación de órdenes de enlace desde SMILES, conformación 3D (ETKDG/MMFF94) y exportación a `.sdf` y `.pdbqt` (Meeko / Open Babel). Soporta ligandos cristalográficos, archivos múltiples (`.sdf`, `.mol2`, `.smi`) o SMILES pegados.
-* **Preparación del receptor:** Protonación avanzada con **PDB2PQR + PROPKA** (o rápida con Open Babel) y generación del receptor rígido `.pdbqt` incluyendo cofactores conservados.
-* **Caja de docking (*Grid Box*) y exportación:** Ajuste visual interactivo de centro y dimensiones, cálculo de volumen y descarga de paquetes `.zip` listos para correr en **PC local** (`run_vina.py`) o **clúster HPC** (`SLURM` / *Job Array*), tanto en modo **docking global** como **re-puntuación / minimización local** (`--score_only` + `--local_only`).
-
-### 4. 📈 Resultados de Docking
-* Lectura de poses de salida (`.pdbqt`, `.sdf`, `.pdb`), tabla de energías ($\Delta G$ en kcal/mol) y constante de inhibición estimada ($K_i$).
-* Cálculo de **RMSD** frente al ligando cristalográfico (validación de *redocking*, criterio $\le 2.0\text{ \AA}$).
-* Inspección 3D y mapa 2D de interacciones pose a pose, matriz comparativa residuos $\times$ poses y exportación a PNG, ChimeraX o PyMOL.
-
-### 5. 🧬 GROMACS (Dinámica Molecular)
-* Genera un paquete completo y reanudable (`run_gromacs.sh`) con nomenclatura AMBER (`HID`/`HIE`/`HIP`/`ASH`/`GLH`/`CYX`), parametrización de ligando (`acpype` + GAFF2/AM1-BCC), archivos `.mdp` (minimización, NVT, NPT y producción) y post-procesado automático a `md_dry.pdb`, `md_dry.xtc` y métricas `.xvg`.
-
-### 6. ⚡ OpenMM (Dinámica Molecular en GPU)
-* Genera un paquete Python (`run_openmm.py`) equivalente al protocolo de GROMACS usando campos de fuerza AMBER + **OpenFF 2.1.0** para el ligando, preparado para ejecutar en **GPU local**, **SLURM** o **Google Colab** (`.ipynb`), generando al final los mismos archivos `.xvg` y trayectorias sin agua.
-
-### 7. 📉 Análisis DM (`.xvg`)
-* Sube los archivos `.xvg` generados por GROMACS u OpenMM (`rmsd_protein.xvg`, `rmsd_ligand.xvg`, `rmsf.xvg`, `gyrate.xvg`, `hbond.xvg`...).
-* Calcula automáticamente medias y desviaciones estándar en la fase estacionaria, exporta el resumen estadístico a `.csv` y genera gráficas listas para publicación en **PNG (300 DPI)** y **SVG vectorial**.
-
----
-
-## 🔄 Flujos de trabajo recomendados
-
-1. **Predicción con IA → Validación física:**
-   * Pestaña 1 (Secuencias → Boltz-2) → Auditor de Confianza IA → Cargar modelo activo → Pestaña 3 (Re-puntuación local Vina) o Pestaña 5/6 (Dinámica Molecular).
-2. **Docking clásico y Cribado Virtual:**
-   * Pestaña 1 (Cargar PDB y limpiar) → Pestaña 3 (Preparar receptor, ligandos y caja → descargar `.zip`) → Ejecutar Vina → Pestaña 4 (Analizar poses y RMSD).
-3. **Dinámica Molecular y Análisis:**
-   * Pestaña 3 (Preparar receptor con PDB2PQR/PROPKA) → Pestaña 5 (GROMACS) o Pestaña 6 (OpenMM) → Ejecutar simulación → Pestaña 7 (Subir `.xvg` y exportar figuras).
-"""
-
-
-def guide_md_to_html(md_text):
-    """Convierte Markdown básico (#, ##, ###, **, *, listas, ---, `code`) a HTML limpio sin dependencias."""
-    import html as _h
-
-    def _inline(txt):
-        # 1. Convertir restos de LaTeX simple ($...$) a Unicode limpio
-        txt = txt.replace("\r", "\\r")
-        txt = re.sub(r"\$([^$]+)\$", lambda m: (
-            m.group(1)
-            .replace(r"\rightarrow", "→")
-            .replace(r"\Delta", "Δ")
-            .replace(r"\le", "≤")
-            .replace(r"\ge", "≥")
-            .replace(r"\times", "×")
-            .replace(r"\alpha", "α")
-            .replace(r"\beta", "β")
-            .replace(r"\pi", "π")
-            .replace(r"\AA", "Å")
-            .replace(r"\text{", "").replace("}", "")
-        ), txt)
-        # 2. Escapar HTML y transformar formato en línea de Markdown
-        txt = _h.escape(txt)
-        txt = re.sub(r"`([^`]+)`", r"<code>\1</code>", txt)
-        txt = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", txt)
-        txt = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", txt)
-        return txt
-
-    out = []
-    list_stack = []  # pila de niveles de indentación para listas anidadas
-
-    def _close_lists(target_indent=-1):
-        while list_stack and list_stack[-1] >= target_indent:
-            list_stack.pop()
-            out.append("</ul>")
-
-    for raw in md_text.splitlines():
-        s = raw.strip()
-        if not s:
-            _close_lists(0)
-            continue
-        if s == "---":
-            _close_lists(0)
-            out.append("<hr>")
-            continue
-        if s.startswith("### "):
-            _close_lists(0)
-            out.append(f"<h3>{_inline(s[4:])}</h3>")
-            continue
-        if s.startswith("## "):
-            _close_lists(0)
-            out.append(f"<h2>{_inline(s[3:])}</h2>")
-            continue
-        if s.startswith("# "):
-            _close_lists(0)
-            out.append(f"<h1>{_inline(s[2:])}</h1>")
-            continue
-
-        m_li = re.match(r"^(\s*)[*-]\s+(.*)$", raw)
-        if m_li:
-            indent = len(m_li.group(1))
-            if not list_stack or indent > list_stack[-1]:
-                list_stack.append(indent)
-                out.append("<ul>")
-            elif indent < list_stack[-1]:
-                _close_lists(indent + 1)
-                if not list_stack:
-                    list_stack.append(indent)
-                    out.append("<ul>")
-            out.append(f"<li>{_inline(m_li.group(2))}</li>")
-            continue
-
-        m_ol = re.match(r"^(\s*)\d+\.\s+(.*)$", raw)
-        if m_ol:
-            _close_lists(0)
-            out.append(f"<p style='margin-left:1rem;'><strong>•</strong> {_inline(m_ol.group(2))}</p>")
-            continue
-
-        _close_lists(0)
-        out.append(f"<p>{_inline(s)}</p>")
-
-    _close_lists(0)
-    body = "\n".join(out)
-
-    return f"""<!DOCTYPE html>
-<html lang="es">
-<head>
-<meta charset="utf-8">
-<title>Guía Rápida — BioDock Studio</title>
-<style>
-  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 880px;
-         margin: 2.5rem auto; padding: 0 1.5rem; line-height: 1.65; color: #1f2937; background: #ffffff; }}
-  h1 {{ color: #0f172a; border-bottom: 2px solid #14b8a6; padding-bottom: 0.4rem; }}
-  h2 {{ color: #0f766e; margin-top: 2rem; }}
-  h3 {{ color: #1e3a8a; margin-top: 1.4rem; }}
-  code {{ background: #f1f5f9; color: #0f172a; padding: 0.15rem 0.4rem; border-radius: 4px;
-          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }}
-  ul {{ padding-left: 1.4rem; margin: 0.4rem 0; }}
-  li {{ margin: 0.3rem 0; }}
-  hr {{ border: none; border-top: 1px solid #e2e8f0; margin: 1.8rem 0; }}
-</style>
-</head>
-<body>
-{body}
-</body>
-</html>"""
-
-
-# ==============================================================================
-# 3. PREPARACIÓN DE VARIABLES Y RENDERIZADO DE PESTAÑAS (TABS)
-# ==============================================================================
-
-# CABECERA GLOBAL (Título + Botón de Ayuda + Estructura activa)
-
-col_title, col_help = st.columns([4.5, 1], vertical_alignment="center")
-with col_title:
-    st.title("🧬 BioDock Studio")
-with col_help:
-    st.download_button(
-        label="📘 Guía de ayuda (.html)",
-        data=guide_md_to_html(BIODOCK_USER_GUIDE_MD).encode("utf-8"),
-        file_name="BioDock_Studio_Guia_Usuario.html",
-        mime="text/html",
-        width="stretch",
-        help="Descarga una guía rápida con las funciones y flujos de trabajo de las 7 pestañas.",
-    )
-
-has_pdb = bool(st.session_state.get("raw_pdb"))
-raw_pdb = st.session_state.get("raw_pdb", "")
-pdb_name = st.session_state.get("pdb_name", "sistema")
-mol_title = st.session_state.get("molecule_title") or extract_molecule_name(raw_pdb, default_code=pdb_name)
-result = None
-lig_options = []
-retained_tuple = ()
-
-if has_pdb:
-    title_suffix = f" — *{mol_title}*" if mol_title and mol_title.upper() != pdb_name.upper() else ""
-    st.caption(f"📌 **Estructura activa:** `{pdb_name}`{title_suffix}")
-    chain_summary = get_chain_summary(raw_pdb)
-    all_chains = list(chain_summary.keys())
-else:
-    st.caption("📌 **Estructura activa:** *Ninguna cargada (puedes cargar una en la primera pestaña o subir archivos directamente en Análisis / MD)*")
-
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
-    "👁️ Visor 3D & Preparación", 
-    "📊 Propiedades Fisicoquímicas & Secuencia",
-    "🧪 Preparación Docking (Vina)", 
-    "📈 Resultados de Docking", 
-    "🧬 GROMACS", 
-    "⚡ OpenMM",
-    "📉 Análisis DM (.xvg)"
-])
-
-
-CONVENTIONAL_LIGANDS = ["PQQ", "FAD", "FMN", "NAD", "NAP", "HEM", "ATP", "ADP", "GTP", "PLP"]
-
-def render_unconventional_ligand_dialog(
-    detected_raw_resnames: list[str],
-    default_map: dict[str, str],
-    key_prefix: str = "unconv_lig",
-) -> dict[str, str]:
-    """
-    Muestra alerta para residuos >3 caracteres (ej. LIG1) y permite elegir
-    un ligando convencional o introducir uno propio de hasta 3 letras.
-    Devuelve explicit_map actualizado.
-    """
-    overrides = dict(st.session_state.get(f"{key_prefix}_overrides", {}))
-    changes_log = []
-
-    for raw_name in detected_raw_resnames:
-        r_up = raw_name.strip().upper()
-        suggested = default_map.get(r_up, r_up[:3])
-        current_val = overrides.get(r_up, suggested)
-
-        st.warning(
-            f"⚠️ **Ligando no convencional detectado:** `{r_up}` "
-            f"(nombre normalizado por defecto: `{suggested}`)."
-        )
-
-        c_sel, c_txt = st.columns([1.4, 1])
-        options = ["Por defecto (normalizado)"] + CONVENTIONAL_LIGANDS + ["Escribir otro..."]
-        default_idx = options.index(current_val) if current_val in CONVENTIONAL_LIGANDS else 0
-
-        with c_sel:
-            choice = st.selectbox(
-                f"Asignar nombre convencional a `{r_up}`:",
-                options,
-                index=default_idx,
-                key=f"{key_prefix}_sel_{r_up}",
-            )
-
-        chosen_code = suggested
-        if choice == "Escribir otro...":
-            with c_txt:
-                typed = st.text_input(
-                    "Código (máx. 3 letras):",
-                    value=current_val if current_val not in CONVENTIONAL_LIGANDS else "",
-                    max_chars=3,
-                    key=f"{key_prefix}_txt_{r_up}",
-                    help="El estándar PDB admite como máximo 3 caracteres en el nombre del residuo.",
-                ).strip().upper()
-            if len(raw_name.strip()) > 0 and choice == "Escribir otro...":
-                st.caption("ℹ️ Introduce un código de **1 a 3 caracteres** (ej. `PQQ`).")
-            clean_typed = "".join(ch for ch in typed if ch.isalnum())[:3]
-            if typed and clean_typed != typed:
-                st.caption("⚠️ Se han eliminado caracteres no alfanuméricos o excedentes (>3).")
-            chosen_code = clean_typed if clean_typed else suggested
-        elif choice != "Por defecto (normalizado)":
-            chosen_code = choice
-
-        overrides[r_up] = chosen_code
-        if chosen_code != suggested:
-            changes_log.append(f"`{r_up}` → `{chosen_code}` (sugerido `{suggested}`)")
-        else:
-            changes_log.append(f"`{r_up}` → `{chosen_code}` (por defecto)")
-
-    st.session_state[f"{key_prefix}_overrides"] = overrides
-    if changes_log:
-        st.info("📝 **Mapeo activo de ligandos:** " + " | ".join(changes_log))
-
-    return overrides
-
-
-from dataclasses import dataclass
 
 
 @dataclass
@@ -5766,8 +4887,863 @@ def update_topol_and_run_script(
     return updated_topol, run_script_text
 
 
-# ---PESTAÑAS ---
+# ==============================================================================
+# SECCION 6  PESTAÑA 6 - DINAMICA MOLECULAR CON OPENMM (GPU)
+# ==============================================================================
+OPENMM_WATERS = {
+    "tip3p": "amber14/tip3p.xml",
+    "spce": "amber14/spce.xml",
+    "tip4pew": "amber14/tip4pew.xml",
+}
 
+
+def build_openmm_script(p, has_ligand):
+    """Genera el script en Python para ejecutar la simulación con OpenMM con protocolo análogo a GROMACS
+    (Minimización -> NVT con posres -> NPT con posres -> Producción) y post-procesado a .xvg + dry."""
+    ff_xml = f"{p['ff']}.xml"
+    water_xml = OPENMM_WATERS.get(p["water"], "amber14/tip3p.xml")
+    box_shape = "dodecahedron" if p["box"] == "dodecahedron" else "cube"
+
+    if has_ligand:
+        lig_imports = (
+            "from openff.toolkit import Molecule\n"
+            "from openmmforcefields.generators import SystemGenerator\n"
+        )
+        setup_block = f"""print("==> 1/6 Cargando proteína, ligando y campos de fuerzas ({ff_xml} + OpenFF 2.1.0)...")
+pdb = PDBFile('protein_amber.pdb')
+off_mol = Molecule.from_file('ligand.sdf', allow_undefined_stereo=True)
+
+system_generator = SystemGenerator(
+    forcefields=['{ff_xml}', '{water_xml}'],
+    small_molecule_forcefield='openff-2.1.0',
+    molecules=[off_mol],
+    forcefield_kwargs={{
+        'constraints': HBonds,
+    }},
+    periodic_forcefield_kwargs={{
+        'nonbondedMethod': PME,
+        'nonbondedCutoff': 1.0 * unit.nanometers,
+    }}
+)
+
+modeller = Modeller(pdb.topology, pdb.positions)
+lig_top = off_mol.to_topology().to_openmm()
+lig_pos = off_mol.conformers[0].to_openmm()
+# Asegurar nombre de residuo 'LIG' para análisis análogo a GROMACS
+for res in lig_top.residues():
+    res.name = 'LIG'
+modeller.add(lig_top, lig_pos)
+
+print("==> 2/6 Solvatando y añadiendo iones en caja {box_shape} (padding={p['dist']} nm, NaCl={p['conc']} M)...")
+modeller.addSolvent(
+    system_generator.forcefield,
+    model='{p["water"]}',
+    boxShape='{box_shape}',
+    padding={p['dist']} * unit.nanometer,
+    ionicStrength={p['conc']} * unit.molar,
+    positiveIon='Na+',
+    negativeIon='Cl-'
+)
+system = system_generator.create_system(modeller.topology, molecules=[off_mol])
+"""
+    else:
+        lig_imports = ""
+        setup_block = f"""print("==> 1/6 Cargando estructura y campo de fuerzas ({ff_xml} + {water_xml})...")
+forcefield = ForceField('{ff_xml}', '{water_xml}')
+pdb = PDBFile('protein_amber.pdb')
+modeller = Modeller(pdb.topology, pdb.positions)
+
+print("==> 2/6 Solvatando y añadiendo iones en caja {box_shape} (padding={p['dist']} nm, NaCl={p['conc']} M)...")
+modeller.addSolvent(
+    forcefield,
+    model='{p["water"]}',
+    boxShape='{box_shape}',
+    padding={p['dist']} * unit.nanometer,
+    ionicStrength={p['conc']} * unit.molar,
+    positiveIon='Na+',
+    negativeIon='Cl-'
+)
+system = forcefield.createSystem(
+    modeller.topology,
+    nonbondedMethod=PME,
+    nonbondedCutoff=1.0 * unit.nanometers,
+    constraints=HBonds
+)
+"""
+
+    steps_nvt = max(int(round(p['nvt_ps'] / p['dt'])), 1)
+    steps_npt = max(int(round(p.get('npt_ps', p['nvt_ps']) / p['dt'])), 1)
+    steps_p = max(int(round(p['prod_ns'] * 1000.0 / p['dt'])), 1)
+    steps_o = max(int(round(p['out_ps'] / p['dt'])), 1)
+
+    return f"""# -*- coding: utf-8 -*-
+\"\"\"
+Script de Dinámica Molecular generado por BioDock Studio para OpenMM.
+Protocolo equivalente a GROMACS:
+  1. Solvatación + neutralización ({p['conc']} M NaCl)
+  2. Minimización de energía
+  3. Equilibración NVT ({p['nvt_ps']} ps) con restricciones de posición (k = 1000 kJ/mol/nm²)
+  4. Equilibración NPT ({p.get('npt_ps', p['nvt_ps'])} ps) con restricciones de posición + Baróstato Monte Carlo
+  5. Producción NPT ({p['prod_ns']} ns) libre + post-procesado (.dcd, .xtc sin agua, .xvg)
+\"\"\"
+import os
+import sys
+import numpy as np
+from openmm import *
+from openmm.app import *
+from openmm import unit
+{lig_imports}
+{setup_block}
+# Guardar sistema solvatado inicial (equivalente a solv_ions.gro)
+with open('solv_ions.pdb', 'w') as f:
+    PDBFile.writeFile(modeller.topology, modeller.positions, f)
+
+# Añadir fuerza de restricciones de posición (equivalente a define = -DPOSRES en GROMACS, k = 1000 kJ/mol/nm²)
+posres = CustomExternalForce("0.5 * k * periodicdistance(x, y, z, x0, y0, z0)^2")
+posres.addGlobalParameter("k", 1000.0 * unit.kilojoules_per_mole / unit.nanometer**2)
+posres.addPerParticleParameter("x0")
+posres.addPerParticleParameter("y0")
+posres.addPerParticleParameter("z0")
+
+water_resnames = {{'HOH', 'WAT', 'SOL', 'TIP3', 'NA', 'CL', 'Na+', 'Cl-'}}
+pos_nm = modeller.positions.value_in_unit(unit.nanometer)
+restrained_count = 0
+for atom in modeller.topology.atoms():
+    if atom.element is not None and atom.element.symbol != 'H' and atom.residue.name not in water_resnames:
+        xyz = pos_nm[atom.index]
+        posres.addParticle(atom.index, [float(xyz[0]), float(xyz[1]), float(xyz[2])])
+        restrained_count += 1
+posres_idx = system.addForce(posres)
+print(f"    Átomos pesados con restricciones posicionales en equilibración: {{restrained_count}}")
+
+integrator = LangevinMiddleIntegrator(
+    {p['temp']} * unit.kelvin,
+    1.0 / unit.picosecond,
+    {p['dt']} * unit.picoseconds
+)
+
+try:
+    platform = Platform.getPlatformByName('CUDA')
+    properties = {{'Precision': 'mixed'}}
+except Exception:
+    try:
+        platform = Platform.getPlatformByName('OpenCL')
+        properties = {{}}
+    except Exception:
+        platform = Platform.getPlatformByName('CPU')
+        properties = {{}}
+
+print("==> Ejecutando en plataforma: " + platform.getName())
+simulation = Simulation(modeller.topology, system, integrator, platform, properties)
+simulation.context.setPositions(modeller.positions)
+
+print("==> 3/6 Minimización de energía (maxIterations={p['em_steps']})...")
+simulation.minimizeEnergy(maxIterations={p['em_steps']})
+em_pos = simulation.context.getState(getPositions=True).getPositions()
+with open('em.pdb', 'w') as f:
+    PDBFile.writeFile(simulation.topology, em_pos, f)
+
+print("==> 4/6 Equilibración NVT con restricciones ({p['nvt_ps']} ps a {p['temp']} K)...")
+simulation.context.setVelocitiesToTemperature({p['temp']} * unit.kelvin)
+simulation.reporters.append(StateDataReporter(
+    'nvt_scalars.csv', 500, step=True, time=True, potentialEnergy=True, temperature=True, speed=True
+))
+simulation.step({steps_nvt})
+simulation.reporters.clear()
+
+print("==> 5/6 Equilibración NPT con restricciones ({p.get('npt_ps', p['nvt_ps'])} ps a {p['pres']} bar)...")
+barostat = MonteCarloBarostat({p['pres']} * unit.bar, {p['temp']} * unit.kelvin, 25)
+system.addForce(barostat)
+simulation.context.reinitialize(preserveState=True)
+simulation.reporters.append(StateDataReporter(
+    'npt_scalars.csv', 500, step=True, time=True, potentialEnergy=True, temperature=True, density=True, speed=True
+))
+simulation.step({steps_npt})
+simulation.reporters.clear()
+
+# Liberar restricciones de posición para la producción (equivalente a md.mdp sin -DPOSRES)
+simulation.context.setParameter("k", 0.0)
+system.removeForce(posres_idx)
+simulation.context.reinitialize(preserveState=True)
+
+print("==> 6/6 Producción NPT libre ({p['prod_ns']} ns)...")
+steps_prod = {steps_p}
+steps_out = {steps_o}
+
+simulation.reporters.append(DCDReporter('md.dcd', steps_out, enforcePeriodicBox=True))
+simulation.reporters.append(CheckpointReporter('md.chk', steps_out * 10))
+simulation.reporters.append(StateDataReporter(
+    'md_scalars.csv', steps_out, step=True, time=True, potentialEnergy=True,
+    kineticEnergy=True, totalEnergy=True, temperature=True, volume=True, density=True, speed=True
+))
+simulation.reporters.append(StateDataReporter(
+    sys.stdout, max(steps_prod // 20, steps_out), step=True, time=True,
+    temperature=True, density=True, speed=True, remainingTime=True, totalSteps=steps_prod
+))
+
+simulation.step(steps_prod)
+final_pos = simulation.context.getState(getPositions=True, enforcePeriodicBox=True).getPositions()
+with open('md_final.pdb', 'w') as f:
+    PDBFile.writeFile(simulation.topology, final_pos, f)
+
+# --- Post-procesado automático equivalente a trjconv / rms / rmsf / gyrate / hbond ---
+print("==> Post-procesando trayectoria (PBC, md_dry.pdb/.xtc y métricas .xvg para BioDock Studio)...")
+try:
+    import mdtraj as md
+
+    traj = md.load('md.dcd', top='em.pdb')
+    # Centrar moléculas en la caja periódica
+    traj.image_molecules(inplace=True)
+
+    # Guardar versión ligera sin agua ni iones para PyMOL (md_dry.pdb + md_dry.xtc)
+    dry_idx = traj.topology.select("not water and not (name Na or name Cl or resname NA or resname CL or resname HOH or resname WAT)")
+    traj_dry = traj.atom_slice(dry_idx)
+    traj_dry[0].save_pdb('md_dry.pdb')
+    traj_dry.save_xtc('md_dry.xtc')
+
+    time_ns = np.arange(traj.n_frames) * ({p['out_ps']} / 1000.0)
+
+    def write_xvg(filename, title, xlabel, ylabel, x_vals, y_vals, legend="Serie 1"):
+        with open(filename, 'w') as fh:
+            fh.write(f'# Generado por BioDock Studio (OpenMM -> MDTraj)\\n')
+            fh.write(f'@    title "{{title}}"\\n')
+            fh.write(f'@    xaxis  label "{{xlabel}}"\\n')
+            fh.write(f'@    yaxis  label "{{ylabel}}"\\n')
+            fh.write(f'@    s0 legend "{{legend}}"\\n')
+            for xv, yv in zip(x_vals, y_vals):
+                fh.write(f"{{xv:12.6f}} {{yv:12.6f}}\\n")
+
+    # 1. RMSD Backbone proteína (nm)
+    bb_idx = traj_dry.topology.select("protein and backbone")
+    if len(bb_idx) > 0:
+        rmsd_prot = md.rmsd(traj_dry, traj_dry, frame=0, atom_indices=bb_idx)
+        write_xvg('rmsd_protein.xvg', 'RMSD Backbone (OpenMM)', 'Time (ns)', 'RMSD (nm)', time_ns, rmsd_prot, 'Backbone')
+
+    # 2. RMSF C-alpha por residuo (nm)
+    ca_idx = traj_dry.topology.select("protein and name CA")
+    if len(ca_idx) > 0:
+        traj_aligned = traj_dry.superpose(traj_dry, frame=0, atom_indices=bb_idx if len(bb_idx) > 0 else ca_idx)
+        rmsf_vals = md.rmsf(traj_aligned, traj_aligned, frame=0, atom_indices=ca_idx)
+        res_nums = [traj_dry.topology.atom(i).residue.resSeq for i in ca_idx]
+        write_xvg('rmsf.xvg', 'RMS Fluctuation C-alpha (OpenMM)', 'Residue', 'RMSF (nm)', res_nums, rmsf_vals, 'C-alpha')
+
+    # 3. Radio de giro de la proteína (nm)
+    prot_idx = traj_dry.topology.select("protein")
+    if len(prot_idx) > 0:
+        rg_vals = md.compute_rg(traj_dry.atom_slice(prot_idx))
+        write_xvg('gyrate.xvg', 'Radius of Gyration (OpenMM)', 'Time (ns)', 'Rg (nm)', time_ns, rg_vals, 'Protein')
+
+    # 4. RMSD del ligando alineado sobre el backbone y puentes de hidrógeno
+    lig_idx = traj_dry.topology.select("resname LIG and not element H")
+    if len(lig_idx) > 0 and len(bb_idx) > 0:
+        traj_fit = traj_dry.superpose(traj_dry, frame=0, atom_indices=bb_idx)
+        ref_xyz = traj_fit.xyz[0, lig_idx, :]
+        cur_xyz = traj_fit.xyz[:, lig_idx, :]
+        rmsd_lig = np.sqrt(np.mean(np.sum((cur_xyz - ref_xyz) ** 2, axis=2), axis=1))
+        write_xvg('rmsd_ligand.xvg', 'RMSD Ligand after Backbone Fit (OpenMM)', 'Time (ns)', 'RMSD (nm)', time_ns, rmsd_lig, 'LIG')
+
+        hbonds = md.baker_hubbard(traj_dry, periodic=False)
+        prot_set = set(prot_idx)
+        lig_all_set = set(traj_dry.topology.select("resname LIG"))
+        hb_counts = []
+        for frame_i in range(traj_dry.n_frames):
+            # Recalcular puentes H por frame entre proteína y ligando
+            fh_hb = md.baker_hubbard(traj_dry[frame_i], periodic=False)
+            cnt = sum(
+                1 for d, h, a in fh_hb
+                if (d in prot_set and a in lig_all_set) or (d in lig_all_set and a in prot_set)
+            )
+            hb_counts.append(cnt)
+        write_xvg('hbond.xvg', 'Hydrogen Bonds Protein-Ligand (OpenMM)', 'Time (ns)', 'Number', time_ns, hb_counts, 'Protein-LIG')
+
+    print("Post-procesado completado: md_dry.pdb, md_dry.xtc y *.xvg generados.")
+except ImportError:
+    print("AVISO: mdtraj no está instalado en md_env (conda install -c conda-forge mdtraj). "
+          "Se omitió la generación automática de md_dry.xtc y *.xvg.")
+except Exception as e:
+    print(f"AVISO en post-procesado: {{e}}")
+
+print("¡Simulación OpenMM finalizada!")
+"""
+
+
+def build_openmm_slurm(job_name="openmm_md", partition=""):
+    """Genera el script SLURM optimizado para nodos GPU usando /scratch."""
+    part_line = f"#SBATCH --partition={partition}\n" if partition else ""
+    return f"""#!/usr/bin/env bash
+#SBATCH --job-name={job_name}
+{part_line}#SBATCH --output=openmm_%j.out
+#SBATCH --error=openmm_%j.err
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:1
+#SBATCH --time=24:00:00
+
+if [ -n "${{SLURM_JOB_ID:-}}" ]; then
+  module purge
+  module load anaconda/anaconda3-26
+  module load cuda/cuda-12.2
+  eval "$(conda shell.bash hook)"
+  conda activate md_env
+fi
+
+set -euo pipefail
+export OPENMM_CPU_THREADS=${{SLURM_CPUS_PER_TASK:-8}}
+
+echo "Host: $(hostname) | Fecha: $(date)"
+nvidia-smi || true
+
+# Ejecutar en disco rápido /scratch si existe en el nodo
+if [ -n "${{SLURM_JOB_ID:-}}" ] && [ -d "/scratch" ]; then
+  export SCRATCH_DIR="/scratch/${{USER}}/${{SLURM_JOB_ID}}"
+  mkdir -p "${{SCRATCH_DIR}}"
+  cp -p "${{SLURM_SUBMIT_DIR}}"/* "${{SCRATCH_DIR}}/"
+  cd "${{SCRATCH_DIR}}"
+
+  trap 'cp -av "${{SCRATCH_DIR}}"/* "${{SLURM_SUBMIT_DIR}}/" 2>/dev/null || true; cd "${{SLURM_SUBMIT_DIR}}"; rm -rf "${{SCRATCH_DIR}}"' EXIT
+fi
+
+python3 -u run_openmm.py
+"""
+
+
+def build_openmm_colab_notebook(job_name="openmm_md", has_ligand=False):
+    """Genera un cuaderno .ipynb listo para ejecutar el paquete OpenMM en Google Colab con GPU."""
+    pkg_list = (
+        "python=3.11 'openmm<8.3' 'cuda-version=12.4' openmmforcefields openff-toolkit ambertools mdtraj importlib_resources"
+        if has_ligand
+        else "python=3.11 'openmm<8.3' 'cuda-version=12.4' mdtraj"
+    )
+    cells = [
+        ("markdown", f"# ⚡ Dinámica Molecular con OpenMM — BioDock Studio\n"
+                     f"**Simulación:** `{job_name}`\n\n"
+                     f"### Cómo ejecutar este cuaderno en Google Colab:\n"
+                     f"1. Activa la aceleración por hardware: **Entorno de ejecución → Cambiar tipo de entorno de ejecución → GPU T4**.\n"
+                     f"2. Ejecuta las celdas en orden (**1 → 2 → 3 → 4**). No es necesario reiniciar el kernel.\n"
+                     f"   * *Nota:* Si ya subiste el archivo `.zip` al panel de archivos de Colab, la Celda 2 lo descomprimirá automáticamente; si no, te pedirá subirlo."),
+        ("code", f"# 1. Instalar Micromamba + entorno aislado Python 3.11 con OpenMM (CUDA) y MDTraj\n"
+                 f"!curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C /usr/local/bin --strip-components=1 bin/micromamba\n"
+                 f"!micromamba create -y -n md_env -c conda-forge {pkg_list}\n"
+                 f"!nvidia-smi"),
+        ("code", "# 2. Comprobar archivos del paquete (descomprimir .zip existente o pedir subida)\n"
+                 "import glob, os, zipfile\n\n"
+                 "if not os.path.exists('run_openmm.py'):\n"
+                 "    existing_zips = [z for z in sorted(glob.glob('*.zip')) if not z.endswith('_resultados_md.zip')]\n"
+                 "    if existing_zips:\n"
+                 "        for fname in existing_zips:\n"
+                 "            with zipfile.ZipFile(fname, 'r') as zf:\n"
+                 "                zf.extractall('.')\n"
+                 "            print(f'Extraído automáticamente: {fname}')\n"
+                 "    if not os.path.exists('run_openmm.py'):\n"
+                 "        from google.colab import files\n"
+                 "        print('Sube el archivo .zip descargado desde la pestaña OpenMM de BioDock Studio:')\n"
+                 "        uploaded = files.upload()\n"
+                 "        for fname in uploaded:\n"
+                 "            if fname.endswith('.zip'):\n"
+                 "                with zipfile.ZipFile(fname, 'r') as zf:\n"
+                 "                    zf.extractall('.')\n"
+                 "                print(f'Extraído: {fname}')\n"
+                 "else:\n"
+                 "    print('Archivos de entrada detectados en el directorio actual.')"),
+        ("code", "# 3. Ejecutar simulación de Dinámica Molecular y post-procesado (.xvg + dry)\n"
+                 "!MPLBACKEND=Agg micromamba run -n md_env python -u run_openmm.py"),
+        ("code", f"# 4. Empaquetar y descargar trayectorias ligeras y métricas .xvg\n"
+                 f"import glob, zipfile\n\n"
+                 f"out_zip = '{job_name}_resultados_md.zip'\n"
+                 f"patterns = ['*.xvg', 'md_dry.pdb', 'md_dry.xtc', 'md_final.pdb', '*_scalars.csv']\n"
+                 f"to_pack = []\n"
+                 f"for pat in patterns:\n"
+                 f"    to_pack.extend(glob.glob(pat))\n\n"
+                 f"with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
+                 f"    for f in sorted(set(to_pack)):\n"
+                 f"        zf.write(f)\n"
+                 f"        print('Añadido:', f)\n\n"
+                 f"try:\n"
+                 f"    from google.colab import files\n"
+                 f"    files.download(out_zip)\n"
+                 f"except ImportError:\n"
+                 f"    print(f'Resultados guardados en {{out_zip}}')")
+    ]
+    return make_colab_notebook(cells)
+
+
+def build_openmm_package(p, protein_pdb, ligand_sdf=None, job_name="openmm_md"):
+    """Crea el diccionario de archivos para el paquete descargable de OpenMM."""
+    prot_lines = [l for l in protein_pdb.splitlines() if l.startswith(("ATOM", "HETATM", "TER"))]
+    prot_txt, _ = amberize_pdb("\n".join(prot_lines) + "\nEND\n")
+    has_ligand = bool(ligand_sdf and ligand_sdf.strip())
+
+    lig_req = (
+        "\n- `ligand.sdf`: Coordenadas 3D y topología química del ligando (con hidrógenos).\n"
+        "- Paquetes adicionales para ligando: `conda install -c conda-forge openmmforcefields openff-toolkit`\n"
+        if has_ligand else ""
+    )
+
+    readme_text = f"""# Entrada para OpenMM — Generado por BioDock Studio
+
+## Contenido
+- `protein_amber.pdb`: Estructura proteica preparada.
+- `run_openmm.py`: Script de ejecución en Python.
+- `run_openmm.sh`: Script de envío a cola SLURM (GPU).{lig_req}
+
+## Ejecución
+```bash
+# En clúster SLURM:
+sbatch run_openmm.sh
+
+# En estación de trabajo local:
+python3 run_openmm.py
+```
+
+Requisitos: OpenMM (conda install -c conda-forge openmm openmmforcefields openff-toolkit ambertools mdtraj)
+"""
+
+    files = {
+        "protein_amber.pdb": prot_txt,
+        "run_openmm.py": build_openmm_script(p, has_ligand),
+        "run_openmm.sh": build_openmm_slurm(job_name=job_name, partition=p.get("partition", "")),
+        f"{job_name}_Colab.ipynb": build_openmm_colab_notebook(job_name=job_name, has_ligand=has_ligand),
+        "README.md": readme_text,
+    }
+    if has_ligand:
+        files["ligand.sdf"] = ligand_sdf
+    return files
+
+
+# ==============================================================================
+# SECCION 7  PESTAÑA 7 - ANALISIS DE TRAYECTORIAS (.xvg)
+# ==============================================================================
+def parse_xvg(text):
+    """Lee un archivo .xvg de GROMACS/Grace y extrae metadatos, leyendas y columnas numéricas."""
+    title = "Trayectoria GROMACS"
+    xlabel = "Tiempo / Residuo"
+    ylabel = "Valor"
+    legends = {}
+    rows = []
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("@"):
+            m_title = re.search(r'@\s+title\s+"([^"]*)"', s)
+            if m_title:
+                title = m_title.group(1)
+                continue
+            m_xlab = re.search(r'@\s+xaxis\s+label\s+"([^"]*)"', s)
+            if m_xlab:
+                xlabel = m_xlab.group(1)
+                continue
+            m_ylab = re.search(r'@\s+yaxis\s+label\s+"([^"]*)"', s)
+            if m_ylab:
+                ylabel = m_ylab.group(1)
+                continue
+            m_leg = re.search(r'@\s+s(\d+)\s+legend\s+"([^"]*)"', s)
+            if m_leg:
+                legends[int(m_leg.group(1))] = m_leg.group(2)
+                continue
+            continue
+        parts = s.split()
+        try:
+            rows.append([float(v) for v in parts])
+        except ValueError:
+            continue
+
+    if not rows:
+        raise ValueError("El archivo .xvg no contiene datos numéricos válidos.")
+
+    # Conservar solo las filas con el nº de columnas más frecuente: una línea truncada
+    # (trabajo interrumpido, copia incompleta) hacía fallar np.array con un array irregular.
+    widths = {}
+    for r in rows:
+        widths[len(r)] = widths.get(len(r), 0) + 1
+    n_cols = max(widths, key=widths.get)
+    rows = [r for r in rows if len(r) == n_cols]
+
+    arr = np.array(rows, dtype=float)
+    n_series = arr.shape[1] - 1
+    series_names = [legends.get(i, f"Serie {i + 1}") for i in range(n_series)]
+    return {
+        "title": title,
+        "xlabel": xlabel,
+        "ylabel": ylabel,
+        "x": arr[:, 0],
+        "y": arr[:, 1:],
+        "series": series_names,
+    }
+
+
+def render_xvg_figure(parsed, x_min, x_max, dark=True, show_window=True, smooth_win=1):
+    """Genera una figura Matplotlib lista para publicación a partir de datos .xvg."""
+    bg = "#0a0c10" if dark else "#ffffff"
+    fg = "#e8eaed" if dark else "#111111"
+    grid_col = "#1e2430" if dark else "#e5e7eb"
+    palette = ["#19e3c5", "#4d7cff", "#ff4fd8", "#ff9f43", "#ffd166", "#ff4b5c", "#a78bfa"]
+
+    fig, ax = plt.subplots(figsize=(9, 4.4), dpi=160)
+    fig.patch.set_facecolor(bg)
+    ax.set_facecolor(bg)
+
+    x = parsed["x"]
+    y_mat = parsed["y"]
+    mask = (x >= x_min) & (x <= x_max)
+
+    if show_window and np.any(mask):
+        ax.axvspan(x_min, x_max, color="#19e3c5" if dark else "#0d9488", alpha=0.10,
+                   label="Ventana estacionaria")
+
+    for idx, sname in enumerate(parsed["series"]):
+        col = palette[idx % len(palette)]
+        y_col = y_mat[:, idx]
+        if smooth_win > 1 and len(y_col) >= smooth_win:
+            ax.plot(x, y_col, color=col, alpha=0.22, linewidth=0.8)
+            kernel = np.ones(smooth_win) / smooth_win
+            y_plot = np.convolve(y_col, kernel, mode="same")
+            lbl = f"{sname} (media móvil {smooth_win})"
+        else:
+            y_plot = y_col
+            lbl = sname
+
+        if np.any(mask):
+            mean_val = float(np.mean(y_col[mask]))
+            std_val = float(np.std(y_col[mask]))
+            lbl = f"{lbl} [{mean_val:.3f} ± {std_val:.3f}]"
+
+        ax.plot(x, y_plot, color=col, linewidth=1.6, label=lbl)
+
+    ax.set_title(parsed["title"], color=fg, fontsize=12, fontweight="bold", pad=10)
+    ax.set_xlabel(parsed["xlabel"], color=fg, fontsize=10)
+    ax.set_ylabel(parsed["ylabel"], color=fg, fontsize=10)
+    ax.tick_params(colors=fg, labelsize=9)
+    for spine in ax.spines.values():
+        spine.set_color(grid_col)
+    ax.grid(True, linestyle="--", linewidth=0.6, color=grid_col, alpha=0.8)
+    leg = ax.legend(frameon=True, facecolor=bg, edgecolor=grid_col, fontsize=8.5, loc="best")
+    for text in leg.get_texts():
+        text.set_color(fg)
+    fig.tight_layout()
+    return fig
+
+
+# ==============================================================================
+# SECCION 8  INTERFAZ: CONFIGURACION, ESTILOS Y GUIA DE USUARIO
+# ==============================================================================
+# st.set_page_config debe ser la PRIMERA llamada a Streamlit del script.
+st.set_page_config(
+    page_title="BioDock Studio",
+    page_icon="🧬",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+st.markdown(
+    """
+<style>
+:root { --bg:#000000; --panel:#0a0c10; --border:#1e2430; --accent:#19e3c5;
+        --accent2:#4d7cff; --text:#e8eaed; --muted:#c0c7d0; }
+
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"],
+[data-testid="stToolbar"], [data-testid="stSidebar"] { background-color: var(--bg) !important; color: var(--text); }
+
+.block-container { padding-top: 2rem; max-width: 1500px; }
+
+h1 { background: linear-gradient(90deg, #19e3c5, #4d7cff, #b06bff);
+     -webkit-background-clip: text; -webkit-text-fill-color: transparent; font-weight: 800; }
+h2, h3, h4, h5 { color: #ffffff !important; }
+p, li, label, span, .stMarkdown, [data-testid="stCaptionContainer"] { color: var(--text); }
+[data-testid="stCaptionContainer"] * { color: var(--muted) !important; }
+hr { border-color: var(--border) !important; }
+
+/* Contenedores con borde */
+[data-testid="stVerticalBlockBorderWrapper"] { border-color: var(--border) !important; border-radius: 14px; }
+
+/* Métricas */
+[data-testid="stMetric"] { background: var(--panel); border: 1px solid var(--border);
+                           border-radius: 12px; padding: 12px 16px; }
+[data-testid="stMetricLabel"] * { color: var(--muted) !important; }
+[data-testid="stMetricValue"] { color: var(--accent) !important; }
+
+/* Botones */
+.stButton > button, .stDownloadButton > button {
+    border-radius: 10px !important; 
+    border: 1px solid #3a445d !important; 
+    background: #0f131b !important; 
+    color: var(--text) !important; 
+}
+
+.stButton > button:hover, .stDownloadButton > button:hover {
+    border-color: var(--accent) !important; 
+    color: var(--accent) !important; 
+}
+
+/* Desplegables flotantes */
+div[data-baseweb="popover"] ul, div[data-baseweb="popover"] > div { 
+    background-color: var(--panel) !important; 
+    border: 1px solid #3a445d !important;
+}
+
+span[data-baseweb="tag"] { 
+    background-color: #0f2f36 !important; 
+    color: var(--accent) !important; 
+}
+
+/* Inputs */
+div[data-baseweb="select"] > div, 
+div[data-baseweb="input"] > div, 
+textarea,
+[data-testid="stFileUploaderDropzone"] { 
+    background-color: var(--panel) !important;
+    border: 1px solid #3a445d !important; 
+    color: #ffffff !important; 
+}
+
+input, textarea, div[data-baseweb="select"] span {
+    color: #ffffff !important;
+}
+
+input::placeholder, textarea::placeholder {
+    color: #9ca3af !important; 
+}
+
+/* Pestañas */
+button[data-baseweb="tab"] { color: var(--muted); background: transparent; }
+button[data-baseweb="tab"][aria-selected="true"] { color: var(--accent); }
+div[data-baseweb="tab-highlight"] { background-color: var(--accent) !important; }
+div[data-baseweb="tab-border"] { background-color: var(--border) !important; }
+
+/* Código / secuencia */
+[data-testid="stCode"] pre, [data-testid="stCode"] code { background: var(--panel) !important; color: #b8f5e8 !important; }
+[data-testid="stAlert"] { background: var(--panel); border: 1px solid var(--border); }
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
+
+BIODOCK_USER_GUIDE_MD = r"""# 📘 Guía Rápida de Usuario — BioDock Studio
+
+**BioDock Studio** es una plataforma integral para inspeccionar estructuras biomoleculares, preparar cálculos de predicción con IA, docking molecular y dinámica molecular, y analizar sus resultados (tanto en PC local / Google Colab como en clústeres HPC con SLURM).
+
+---
+
+## 🗺️ Mapa de las 7 pestañas
+
+### 1. 👁️ Visor 3D & Preparación
+* **Carga de estructuras:**
+  * **Código PDB (RCSB):** Descarga directa por código de 4 caracteres (ej. `1HSG`).
+  * **Archivo local (`.pdb` / `.cif`):** Carga estructuras propias o modelos generados por IA.
+  * **Secuencia de aminoácidos (HPC / Colab):** Genera archivos `.yaml` multi-entidad (proteínas + ligandos SMILES), `.fasta`, scripts SLURM y cuadernos de Google Colab para **Boltz-2**, **AlphaFold2** y **Rosetta**.
+  * **Auditor de Confianza IA:** Evalúa modelos de **Boltz-2 / AlphaFold 3** (`.cif`/`.pdb` + `confidence_*.json` + `affinity_*.json`), mostrando `pTM`, `ipTM`, `pLDDT`, $\Delta G$ e $\text{IC}_{50}$ estimada, y permite cargar el modelo como estructura activa.
+* **Limpieza y filtrado:** Selección de cadenas, eliminación de aguas (`HOH`) e iones, y retención selectiva de cofactores esenciales (ej. `NAP`, `HEM`, `ZN`) para mantenerlos fijos en el receptor.
+* **Visor 3D e interacciones:** Representaciones *Cartoon*, superficie, bolsillo de unión, detección de interacciones con **PLIP** (puentes de H, hidrofóbicos, $\pi$-stacking, puentes salinos...), mapa 2D y exportación a **PNG**, **ChimeraX (`.cxc`)** y **PyMOL (`.pse`/`.pml`)**.
+
+### 2. 📊 Propiedades Fisicoquímicas & Secuencia
+* **Metadatos RCSB:** Método experimental, resolución, organismo, sistema de expresión y detección automática de proteínas de membrana.
+* **Análisis de secuencia:** Peso molecular, punto isoeléctrico ($pI$), índice de inestabilidad, aromaticidad, porcentaje de hélice $\alpha$ / lámina $\beta$ y exportación a **FASTA**.
+
+### 3. 🧪 Preparación Docking (Vina)
+* **Preparación del ligando:** Protonación a pH fisiológico, asignación de órdenes de enlace desde SMILES, conformación 3D (ETKDG/MMFF94) y exportación a `.sdf` y `.pdbqt` (Meeko / Open Babel). Soporta ligandos cristalográficos, archivos múltiples (`.sdf`, `.mol2`, `.smi`) o SMILES pegados.
+* **Preparación del receptor:** Protonación avanzada con **PDB2PQR + PROPKA** (o rápida con Open Babel) y generación del receptor rígido `.pdbqt` incluyendo cofactores conservados.
+* **Caja de docking (*Grid Box*) y exportación:** Ajuste visual interactivo de centro y dimensiones, cálculo de volumen y descarga de paquetes `.zip` listos para correr en **PC local** (`run_vina.py`) o **clúster HPC** (`SLURM` / *Job Array*), tanto en modo **docking global** como **re-puntuación / minimización local** (`--score_only` + `--local_only`).
+
+### 4. 📈 Resultados de Docking
+* Lectura de poses de salida (`.pdbqt`, `.sdf`, `.pdb`), tabla de energías ($\Delta G$ en kcal/mol) y constante de inhibición estimada ($K_i$).
+* Cálculo de **RMSD** frente al ligando cristalográfico (validación de *redocking*, criterio $\le 2.0\text{ \AA}$).
+* Inspección 3D y mapa 2D de interacciones pose a pose, matriz comparativa residuos $\times$ poses y exportación a PNG, ChimeraX o PyMOL.
+
+### 5. 🧬 GROMACS (Dinámica Molecular)
+* Genera un paquete completo y reanudable (`run_gromacs.sh`) con nomenclatura AMBER (`HID`/`HIE`/`HIP`/`ASH`/`GLH`/`CYX`), parametrización de ligando (`acpype` + GAFF2/AM1-BCC), archivos `.mdp` (minimización, NVT, NPT y producción) y post-procesado automático a `md_dry.pdb`, `md_dry.xtc` y métricas `.xvg`.
+
+### 6. ⚡ OpenMM (Dinámica Molecular en GPU)
+* Genera un paquete Python (`run_openmm.py`) equivalente al protocolo de GROMACS usando campos de fuerza AMBER + **OpenFF 2.1.0** para el ligando, preparado para ejecutar en **GPU local**, **SLURM** o **Google Colab** (`.ipynb`), generando al final los mismos archivos `.xvg` y trayectorias sin agua.
+
+### 7. 📉 Análisis DM (`.xvg`)
+* Sube los archivos `.xvg` generados por GROMACS u OpenMM (`rmsd_protein.xvg`, `rmsd_ligand.xvg`, `rmsf.xvg`, `gyrate.xvg`, `hbond.xvg`...).
+* Calcula automáticamente medias y desviaciones estándar en la fase estacionaria, exporta el resumen estadístico a `.csv` y genera gráficas listas para publicación en **PNG (300 DPI)** y **SVG vectorial**.
+
+---
+
+## 🔄 Flujos de trabajo recomendados
+
+1. **Predicción con IA → Validación física:**
+   * Pestaña 1 (Secuencias → Boltz-2) → Auditor de Confianza IA → Cargar modelo activo → Pestaña 3 (Re-puntuación local Vina) o Pestaña 5/6 (Dinámica Molecular).
+2. **Docking clásico y Cribado Virtual:**
+   * Pestaña 1 (Cargar PDB y limpiar) → Pestaña 3 (Preparar receptor, ligandos y caja → descargar `.zip`) → Ejecutar Vina → Pestaña 4 (Analizar poses y RMSD).
+3. **Dinámica Molecular y Análisis:**
+   * Pestaña 3 (Preparar receptor con PDB2PQR/PROPKA) → Pestaña 5 (GROMACS) o Pestaña 6 (OpenMM) → Ejecutar simulación → Pestaña 7 (Subir `.xvg` y exportar figuras).
+"""
+
+
+def guide_md_to_html(md_text):
+    """Convierte Markdown básico (#, ##, ###, **, *, listas, ---, `code`) a HTML limpio sin dependencias."""
+    def _inline(txt):
+        # 1. Convertir restos de LaTeX simple ($...$) a Unicode limpio
+        txt = txt.replace("\r", "")
+        txt = re.sub(r"\$([^$]+)\$", lambda m: (
+            m.group(1)
+            .replace(r"\rightarrow", "→")
+            .replace(r"\Delta", "Δ")
+            .replace(r"\le", "≤")
+            .replace(r"\ge", "≥")
+            .replace(r"\times", "×")
+            .replace(r"\alpha", "α")
+            .replace(r"\beta", "β")
+            .replace(r"\pi", "π")
+            .replace(r"\AA", "Å")
+            # \text{...} -> ...  (se quitan solo las llaves de ese comando)
+        ), txt)
+        txt = re.sub(r"\\text\{([^}]*)\}", r"\1", txt)
+        # 2. Escapar HTML y transformar formato en línea de Markdown
+        txt = html_lib.escape(txt)
+        txt = re.sub(r"`([^`]+)`", r"<code>\1</code>", txt)
+        txt = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", txt)
+        txt = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", txt)
+        return txt
+
+    out = []
+    list_stack = []  # pila de niveles de indentación para listas anidadas
+
+    def _close_lists(target_indent=-1):
+        while list_stack and list_stack[-1] >= target_indent:
+            list_stack.pop()
+            out.append("</ul>")
+
+    for raw in md_text.splitlines():
+        s = raw.strip()
+        if not s:
+            _close_lists(0)
+            continue
+        if s == "---":
+            _close_lists(0)
+            out.append("<hr>")
+            continue
+        if s.startswith("### "):
+            _close_lists(0)
+            out.append(f"<h3>{_inline(s[4:])}</h3>")
+            continue
+        if s.startswith("## "):
+            _close_lists(0)
+            out.append(f"<h2>{_inline(s[3:])}</h2>")
+            continue
+        if s.startswith("# "):
+            _close_lists(0)
+            out.append(f"<h1>{_inline(s[2:])}</h1>")
+            continue
+
+        m_li = re.match(r"^(\s*)[*-]\s+(.*)$", raw)
+        if m_li:
+            indent = len(m_li.group(1))
+            if not list_stack or indent > list_stack[-1]:
+                list_stack.append(indent)
+                out.append("<ul>")
+            elif indent < list_stack[-1]:
+                _close_lists(indent + 1)
+                if not list_stack:
+                    list_stack.append(indent)
+                    out.append("<ul>")
+            out.append(f"<li>{_inline(m_li.group(2))}</li>")
+            continue
+
+        m_ol = re.match(r"^(\s*)\d+\.\s+(.*)$", raw)
+        if m_ol:
+            _close_lists(0)
+            out.append(f"<p style='margin-left:1rem;'><strong>•</strong> {_inline(m_ol.group(2))}</p>")
+            continue
+
+        _close_lists(0)
+        out.append(f"<p>{_inline(s)}</p>")
+
+    _close_lists(0)
+    body = "\n".join(out)
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Guía Rápida — BioDock Studio</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 880px;
+         margin: 2.5rem auto; padding: 0 1.5rem; line-height: 1.65; color: #1f2937; background: #ffffff; }}
+  h1 {{ color: #0f172a; border-bottom: 2px solid #14b8a6; padding-bottom: 0.4rem; }}
+  h2 {{ color: #0f766e; margin-top: 2rem; }}
+  h3 {{ color: #1e3a8a; margin-top: 1.4rem; }}
+  code {{ background: #f1f5f9; color: #0f172a; padding: 0.15rem 0.4rem; border-radius: 4px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }}
+  ul {{ padding-left: 1.4rem; margin: 0.4rem 0; }}
+  li {{ margin: 0.3rem 0; }}
+  hr {{ border: none; border-top: 1px solid #e2e8f0; margin: 1.8rem 0; }}
+</style>
+</head>
+<body>
+{body}
+</body>
+</html>"""
+
+
+# ==============================================================================
+# SECCION 9  CABECERA, ESTRUCTURA ACTIVA Y CREACION DE LAS 7 PESTAÑAS
+# ==============================================================================
+col_title, col_help = st.columns([4.5, 1], vertical_alignment="center")
+
+
+with col_title:
+    st.title("🧬 BioDock Studio")
+
+
+with col_help:
+    st.download_button(
+        label="📘 Guía de ayuda (.html)",
+        data=guide_md_to_html(BIODOCK_USER_GUIDE_MD).encode("utf-8"),
+        file_name="BioDock_Studio_Guia_Usuario.html",
+        mime="text/html",
+        width="stretch",
+        help="Descarga una guía rápida con las funciones y flujos de trabajo de las 7 pestañas.",
+    )
+
+
+# --- Estado compartido por todas las pestañas ---
+# `result` lo rellena la pestaña 1 al procesar la estructura; las demás pestañas comprueban
+# que no sea None antes de usarlo (antes provocaba un TypeError/NameError si no había
+# ninguna cadena seleccionada en el panel de limpieza).
+has_pdb = bool(st.session_state.get("raw_pdb"))
+raw_pdb = st.session_state.get("raw_pdb", "")
+pdb_name = st.session_state.get("pdb_name", "sistema")
+mol_title = st.session_state.get("molecule_title") or extract_molecule_name(raw_pdb, default_code=pdb_name)
+
+result = None            # salida de process_pdb_structure() (proteína limpia, ligandos, cadenas)
+lig_options = []         # etiquetas "RES NUM:CADENA" de los ligandos separados
+retained_tuple = ()      # cofactores/iones conservados en el receptor
+selected_chains = []     # cadenas elegidas en el panel de limpieza (pestaña 1)
+remove_water = True      # opciones de limpieza, necesarias en la pestaña 3
+remove_ions = True
+chain_summary = {}
+all_chains = []
+
+
+if has_pdb:
+    title_suffix = f" — *{mol_title}*" if mol_title and mol_title.upper() != pdb_name.upper() else ""
+    st.caption(f"📌 **Estructura activa:** `{pdb_name}`{title_suffix}")
+    chain_summary = get_chain_summary(raw_pdb)
+    all_chains = list(chain_summary.keys())
+else:
+    st.caption("📌 **Estructura activa:** *Ninguna cargada (puedes cargar una en la primera pestaña o subir archivos directamente en Análisis / MD)*")
+
+
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "👁️ Visor 3D & Preparación", 
+    "📊 Propiedades Fisicoquímicas & Secuencia",
+    "🧪 Preparación Docking (Vina)", 
+    "📈 Resultados de Docking", 
+    "🧬 GROMACS", 
+    "⚡ OpenMM",
+    "📉 Análisis DM (.xvg)"
+])
+
+
+# ==============================================================================
+# SECCION 10  CONTENIDO DE LAS PESTAÑAS
+# ==============================================================================
 with tab1:
     with st.container(border=True):
         st.markdown("#### 📥 Cargar o cambiar estructura proteica")
@@ -6637,229 +6613,236 @@ echo "¡Completado!"
                     )
 
         with col_vis:
-            st.markdown("### 👁️ Visor 3D Interactivo")
+            # Sin cadenas seleccionadas no hay estructura procesada: antes el visor
+            # intentaba leer result[...] y la aplicación fallaba con un error de Python.
+            if result is None:
+                st.info("Selecciona al menos una cadena en el panel de limpieza para ver la estructura en 3D.")
+            else:
+                st.markdown("### 👁️ Visor 3D Interactivo")
 
-            c_style, c_col = st.columns(2)
-            with c_style:
-                style_opt = st.selectbox("Estilo:", STYLE_OPTIONS)
-            with c_col:
-                color_opt = st.selectbox("Color:", COLOR_OPTIONS)
+                c_style, c_col = st.columns(2)
+                with c_style:
+                    style_opt = st.selectbox("Estilo:", STYLE_OPTIONS)
+                with c_col:
+                    color_opt = st.selectbox("Color:", COLOR_OPTIONS)
 
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                show_protein = st.checkbox("Proteína", value=True)
-            with c2:
-                show_ligand = st.checkbox("Ligando", value=True)
-            with c3:
-                outline = st.checkbox("Contorno", value=False,
-                                      help="Dibuja una línea blanca alrededor de las formas: separa las "
-                                           "zonas que se solapan y da relieve a la estructura.")
-            with c4:
-                spin = st.checkbox("Girar", value=False)
+                c1, c2, c3, c4 = st.columns(4)
+                with c1:
+                    show_protein = st.checkbox("Proteína", value=True)
+                with c2:
+                    show_ligand = st.checkbox("Ligando", value=True)
+                with c3:
+                    outline = st.checkbox("Contorno", value=False,
+                                          help="Dibuja una línea blanca alrededor de las formas: separa las "
+                                               "zonas que se solapan y da relieve a la estructura.")
+                with c4:
+                    spin = st.checkbox("Girar", value=False)
 
-            pk1, pk2 = st.columns([2, 1])
-            with pk1:
-                pocket_on = st.checkbox("Resaltar residuos del bolsillo (cercanos al ligando)", value=False)
-            pocket_list = None
-            if pocket_on:
-                with pk2:
-                    pocket_dist = st.slider("Distancia (Å)", 3.0, 8.0, 5.0, 0.5, key="pocket_dist")
-                pk_opts = sorted({f"{n} {num}:{ch}" for n, num, ch in result["ligands"]})
-                if pk_opts:
-                    with pk1:
-                        pk_lig = st.selectbox("Ligando de referencia del bolsillo:", pk_opts,
-                                              key=f"pocket_lig_{pdb_name}")
-                    pk_res, pk_rest = pk_lig.split(" ", 1)
-                    pk_num, pk_chain = pk_rest.split(":")
-                    pk_pdb = extract_single_ligand(raw_pdb, pk_res, int(pk_num), pk_chain)
-                    pocket_list = pocket_residues(result["cleaned"], pk_pdb, pocket_dist)
-                    st.caption(f"{len(pocket_list)} residuos a ≤ {pocket_dist:.1f} Å de {pk_lig}: " +
-                               ", ".join(f"{r['resname']}{r['resnum']}" for r in pocket_list[:25]) +
-                               ("…" if len(pocket_list) > 25 else ""))
-                else:
-                    st.caption("No hay ligando orgánico en las cadenas seleccionadas: no hay bolsillo que resaltar.")
-            surf_opacity = 0.6
-            if style_opt == "Superficie + Cartoon":
-                surf_opacity = st.slider("Opacidad de la superficie", 0.1, 1.0, 0.6, 0.05)
+                pk1, pk2 = st.columns([2, 1])
+                with pk1:
+                    pocket_on = st.checkbox("Resaltar residuos del bolsillo (cercanos al ligando)", value=False)
+                pocket_list = None
+                if pocket_on:
+                    with pk2:
+                        pocket_dist = st.slider("Distancia (Å)", 3.0, 8.0, 5.0, 0.5, key="pocket_dist")
+                    pk_opts = sorted({f"{n} {num}:{ch}" for n, num, ch in result["ligands"]})
+                    if pk_opts:
+                        with pk1:
+                            pk_lig = st.selectbox("Ligando de referencia del bolsillo:", pk_opts,
+                                                  key=f"pocket_lig_{pdb_name}")
+                        pk_res, pk_rest = pk_lig.split(" ", 1)
+                        pk_num, pk_chain = pk_rest.split(":")
+                        pk_pdb = extract_single_ligand(raw_pdb, pk_res, int(pk_num), pk_chain)
+                        pocket_list = pocket_residues(result["cleaned"], pk_pdb, pocket_dist)
+                        st.caption(f"{len(pocket_list)} residuos a ≤ {pocket_dist:.1f} Å de {pk_lig}: " +
+                                   ", ".join(f"{r['resname']}{r['resnum']}" for r in pocket_list[:25]) +
+                                   ("…" if len(pocket_list) > 25 else ""))
+                    else:
+                        st.caption("No hay ligando orgánico en las cadenas seleccionadas: no hay bolsillo que resaltar.")
+                surf_opacity = 0.6
+                if style_opt == "Superficie + Cartoon":
+                    surf_opacity = st.slider("Opacidad de la superficie", 0.1, 1.0, 0.6, 0.05)
 
-            if color_opt == "Estructura secundaria":
-                st.caption("🔴 Hélice α · 🟡 Lámina β · ⚫ Lazo")
-            elif color_opt == "Propiedad del residuo":
-                st.caption("🟠 Hidrofóbico · 🟢 Polar · 🔵 Básico (+) · 🔴 Ácido (−)")
-            elif color_opt == "Factor B":
-                if st.session_state.get("is_plddt", False):
-                    st.caption("🔴 pLDDT bajo (<50) → 🔵 pLDDT alto (>90) [Escala IA detectada]")
-                else:
-                    st.caption("🔴 B alto (móvil, ≥80 Å²) → 🔵 B bajo (rígido, ≤10 Å²)")
+                if color_opt == "Estructura secundaria":
+                    st.caption("🔴 Hélice α · 🟡 Lámina β · ⚫ Lazo")
+                elif color_opt == "Propiedad del residuo":
+                    st.caption("🟠 Hidrofóbico · 🟢 Polar · 🔵 Básico (+) · 🔴 Ácido (−)")
+                elif color_opt == "Factor B":
+                    if st.session_state.get("is_plddt", False):
+                        st.caption("🔴 pLDDT bajo (<50) → 🔵 pLDDT alto (>90) [Escala IA detectada]")
+                    else:
+                        st.caption("🔴 B alto (móvil, ≥80 Å²) → 🔵 B bajo (rígido, ≤10 Å²)")
 
-            # ---- Interacciones ligando–proteína ----
-            inter_data = None
-            lig_inter_opts = sorted({f"{n} {num}:{ch}" for n, num, ch in result["ligands"]})
-            if lig_inter_opts:
-                show_inter = st.checkbox("Mostrar interacciones ligando–proteína", value=False)
-                if show_inter:
-                    ci1, ci2 = st.columns([1, 2])
-                    with ci1:
-                        sel_lig = st.selectbox("Ligando:", lig_inter_opts, key=f"inter_lig_{pdb_name}")
-                    i_res, i_rest = sel_lig.split(" ", 1)
-                    i_num, i_chain = i_rest.split(":")
-                    with st.spinner("Analizando interacciones..."):
-                        i_items, i_method, i_err = analyze_interactions(
-                            raw_pdb, tuple(selected_chains), i_res, int(i_num), i_chain)
-                    if i_err:
-                        st.warning(i_err)
-                    if i_items:
-                        found = sorted({it["tipo"] for it in i_items})
-                        with ci2:
-                            chosen = st.multiselect("Tipos:", found, default=found,
-                                                    key=f"inter_types_{pdb_name}_{sel_lig}")
-                        show_labels = st.checkbox("Etiquetas de residuos", value=True)
-                        inter_data = {
-                            "items": [it for it in i_items if it["tipo"] in chosen],
-                            "all_items": i_items,
-                            "labels": show_labels,
-                            "sel_lig": sel_lig,
-                            "resname": i_res,
-                            "resnum": int(i_num),
-                            "chain": i_chain,
-                        }
-                        st.caption(f"Método: {i_method} · " +
-                                   " ".join(f"{INTER_EMOJI.get(t, '▫️')} {t}" for t in chosen))
-                    elif not i_err:
-                        st.info("No se detectaron interacciones para este ligando.")
+                # ---- Interacciones ligando–proteína ----
+                inter_data = None
+                lig_inter_opts = sorted({f"{n} {num}:{ch}" for n, num, ch in result["ligands"]})
+                if lig_inter_opts:
+                    show_inter = st.checkbox("Mostrar interacciones ligando–proteína", value=False)
+                    if show_inter:
+                        ci1, ci2 = st.columns([1, 2])
+                        with ci1:
+                            sel_lig = st.selectbox("Ligando:", lig_inter_opts, key=f"inter_lig_{pdb_name}")
+                        i_res, i_rest = sel_lig.split(" ", 1)
+                        i_num, i_chain = i_rest.split(":")
+                        with st.spinner("Analizando interacciones..."):
+                            i_items, i_method, i_err = analyze_interactions(
+                                raw_pdb, tuple(selected_chains), i_res, int(i_num), i_chain)
+                        if i_err:
+                            st.warning(i_err)
+                        if i_items:
+                            found = sorted({it["tipo"] for it in i_items})
+                            with ci2:
+                                chosen = st.multiselect("Tipos:", found, default=found,
+                                                        key=f"inter_types_{pdb_name}_{sel_lig}")
+                            show_labels = st.checkbox("Etiquetas de residuos", value=True)
+                            inter_data = {
+                                "items": [it for it in i_items if it["tipo"] in chosen],
+                                "all_items": i_items,
+                                "labels": show_labels,
+                                "sel_lig": sel_lig,
+                                "resname": i_res,
+                                "resnum": int(i_num),
+                                "chain": i_chain,
+                            }
+                            st.caption(f"Método: {i_method} · " +
+                                       " ".join(f"{INTER_EMOJI.get(t, '▫️')} {t}" for t in chosen))
+                        elif not i_err:
+                            st.info("No se detectaron interacciones para este ligando.")
 
-            all_nums = [r[1] for v in result["chains"].values() for r in v] or [1, 2]
-            view_obj = build_3dmol_view(
-                result["cleaned"], result["ligand"], style_opt, color_opt,
-                show_protein, show_ligand, min(all_nums), max(all_nums),
-                surf_opacity, pocket_list, outline, spin, inter_data,
-                cofactors=retained_tuple
-            )
-            showmol(view_obj, height=560, width=700)
-
-            with st.expander("📤 Exportar imagen PNG / ChimeraX / PyMOL", expanded=False):
-                exp_tool1 = st.radio(
-                    "Formato de exportación:",
-                    ["Imagen PNG (alta resolución)", "ChimeraX (.cxc)", "PyMOL (.pse / .pml)"],
-                    horizontal=True,
-                    key=f"exp_tool_t1_{pdb_name}"
+                all_nums = [r[1] for v in result["chains"].values() for r in v] or [1, 2]
+                view_obj = build_3dmol_view(
+                    result["cleaned"], result["ligand"], style_opt, color_opt,
+                    show_protein, show_ligand, min(all_nums), max(all_nums),
+                    surf_opacity, pocket_list, outline, spin, inter_data,
+                    cofactors=retained_tuple
                 )
+                showmol(view_obj, height=560, width=700)
 
-                if exp_tool1 == "Imagen PNG (alta resolución)":
-                    bg_opt1 = st.radio(
-                        "Fondo de la imagen:",
-                        ["Transparente", "Blanco", "Negro"],
+                with st.expander("📤 Exportar imagen PNG / ChimeraX / PyMOL", expanded=False):
+                    exp_tool1 = st.radio(
+                        "Formato de exportación:",
+                        ["Imagen PNG (alta resolución)", "ChimeraX (.cxc)", "PyMOL (.pse / .pml)"],
                         horizontal=True,
-                        key=f"bg_png_t1_{pdb_name}"
-                    )
-                    render_3d_png_capture_button(
-                        filename=f"{pdb_name}_vista3D_{bg_opt1.lower()}.png",
-                        key_suffix=f"t1_{pdb_name}",
+                        key=f"exp_tool_t1_{pdb_name}"
                     )
 
-                elif exp_tool1 == "ChimeraX (.cxc)":
-                    if inter_data and inter_data.get("items"):
-                        cpx_cx1 = build_complex_pdb(
-                            raw_pdb, tuple(selected_chains),
-                            inter_data["resname"], inter_data["resnum"], inter_data["chain"]
+                    if exp_tool1 == "Imagen PNG (alta resolución)":
+                        bg_opt1 = st.radio(
+                            "Fondo de la imagen:",
+                            ["Transparente", "Blanco", "Negro"],
+                            horizontal=True,
+                            key=f"bg_png_t1_{pdb_name}"
                         )
-                        cxc_txt1 = build_chimerax_cxc(
-                            inter_data["items"], f"/{inter_data['chain']}:{inter_data['resnum']}"
+                        render_3d_png_capture_button(
+                            filename=f"{pdb_name}_vista3D_{bg_opt1.lower()}.png",
+                            key_suffix=f"t1_{pdb_name}",
                         )
-                        cx_zip1 = zip_files({
-                            "complejo.pdb": cpx_cx1,
-                            "interacciones.cxc": cxc_txt1,
-                            "LEEME.txt": "Abre ChimeraX en esta carpeta y ejecuta: open interacciones.cxc\n"
-                        })
-                        st.download_button(
-                            "📥 Descargar paquete ChimeraX (.zip)",
-                            cx_zip1,
-                            file_name=f"{pdb_name}_{inter_data['resname']}_chimerax.zip",
-                            mime="application/zip",
-                            type="primary",
-                            width='stretch',
-                            key=f"dl_cx_t1_{pdb_name}"
-                        )
+
+                    elif exp_tool1 == "ChimeraX (.cxc)":
+                        if inter_data and inter_data.get("items"):
+                            cpx_cx1 = build_complex_pdb(
+                                raw_pdb, tuple(selected_chains),
+                                inter_data["resname"], inter_data["resnum"], inter_data["chain"]
+                            )
+                            cxc_txt1 = build_chimerax_cxc(
+                                inter_data["items"], f"/{inter_data['chain']}:{inter_data['resnum']}"
+                            )
+                            cx_zip1 = zip_files({
+                                "complejo.pdb": cpx_cx1,
+                                "interacciones.cxc": cxc_txt1,
+                                "LEEME.txt": "Abre ChimeraX en esta carpeta y ejecuta: open interacciones.cxc\n"
+                            })
+                            st.download_button(
+                                "📥 Descargar paquete ChimeraX (.zip)",
+                                cx_zip1,
+                                file_name=f"{pdb_name}_{inter_data['resname']}_chimerax.zip",
+                                mime="application/zip",
+                                type="primary",
+                                width='stretch',
+                                key=f"dl_cx_t1_{pdb_name}"
+                            )
+                        else:
+                            st.info("Activa arriba «Mostrar interacciones ligando–proteína» para exportar el script con interacciones a ChimeraX.")
+
                     else:
-                        st.info("Activa arriba «Mostrar interacciones ligando–proteína» para exportar el script con interacciones a ChimeraX.")
-
-                else:
-                    if inter_data and inter_data.get("items"):
-                        cpx_dl = build_complex_pdb(
-                            raw_pdb, tuple(selected_chains),
-                            inter_data["resname"], inter_data["resnum"], inter_data["chain"]
-                        )
-                        pm_custom1 = pymol_ui("t1")
-                        pse_key = f"pse_{pdb_name}_{inter_data['sel_lig']}"
-                        if st.button("🧩 Generar sesión de PyMOL (.pse)", key=f"btn_{pse_key}"):
-                            with st.spinner("Generando la sesión con PLIP + PyMOL..."):
-                                st.session_state[pse_key] = export_pymol_session(
-                                    cpx_dl,
-                                    f"{inter_data['resname']}:{inter_data['chain']}:{inter_data['resnum']}",
-                                    inter_data["all_items"],
-                                    f"resn {inter_data['resname']} and chain {inter_data['chain']} and resi {inter_data['resnum']}",
-                                    pymol_exe=pm_custom1
+                        if inter_data and inter_data.get("items"):
+                            cpx_dl = build_complex_pdb(
+                                raw_pdb, tuple(selected_chains),
+                                inter_data["resname"], inter_data["resnum"], inter_data["chain"]
+                            )
+                            pm_custom1 = pymol_ui("t1")
+                            pse_key = f"pse_{pdb_name}_{inter_data['sel_lig']}"
+                            if st.button("🧩 Generar sesión de PyMOL (.pse)", key=f"btn_{pse_key}"):
+                                with st.spinner("Generando la sesión con PLIP + PyMOL..."):
+                                    st.session_state[pse_key] = export_pymol_session(
+                                        cpx_dl,
+                                        f"{inter_data['resname']}:{inter_data['chain']}:{inter_data['resnum']}",
+                                        inter_data["all_items"],
+                                        f"resn {inter_data['resname']} and chain {inter_data['chain']} and resi {inter_data['resnum']}",
+                                        pymol_exe=pm_custom1
+                                    )
+                            if pse_key in st.session_state:
+                                pse_data, pse_name, pse_desc = st.session_state[pse_key]
+                                st.download_button(
+                                    f"📥 Descargar {pse_name}", pse_data, file_name=pse_name,
+                                    mime="application/octet-stream", type="primary", key=f"dl_{pse_key}"
                                 )
-                        if pse_key in st.session_state:
-                            pse_data, pse_name, pse_desc = st.session_state[pse_key]
-                            st.download_button(
-                                f"📥 Descargar {pse_name}", pse_data, file_name=pse_name,
-                                mime="application/octet-stream", type="primary", key=f"dl_{pse_key}"
-                            )
-                            st.caption(pse_desc)
-                    else:
-                        st.info("Activa arriba «Mostrar interacciones ligando–proteína» para generar la sesión de PyMOL.")
+                                st.caption(pse_desc)
+                        else:
+                            st.info("Activa arriba «Mostrar interacciones ligando–proteína» para generar la sesión de PyMOL.")
 
-            if inter_data and inter_data.get("items"):
-                st.markdown("**Interacciones detectadas**")
-                st.dataframe(
-                    [{"Tipo": it["tipo"], "Residuo": f"{it['resname']}{it['resnum']}",
-                      "Cadena": it["chain"], "Distancia (Å)": it["dist"]}
-                     for it in sorted(inter_data["items"], key=lambda t: (t["chain"], t["resnum"], t["tipo"]))],
-                    width='stretch', hide_index=True)
+                if inter_data and inter_data.get("items"):
+                    st.markdown("**Interacciones detectadas**")
+                    st.dataframe(
+                        [{"Tipo": it["tipo"], "Residuo": f"{it['resname']}{it['resnum']}",
+                          "Cadena": it["chain"], "Distancia (Å)": it["dist"]}
+                         for it in sorted(inter_data["items"], key=lambda t: (t["chain"], t["resnum"], t["tipo"]))],
+                        width='stretch', hide_index=True)
 
-                with st.expander("🗺️ Mapa 2D de interacciones", expanded=False):
-                    dark_map = st.checkbox("Fondo oscuro", value=True, key=f"map_dark_{pdb_name}")
-                    smi_map = ensure_smiles(pdb_name, inter_data["sel_lig"], inter_data["resname"])
-                    lig_pdb_map = extract_single_ligand(
-                        raw_pdb, inter_data["resname"], inter_data["resnum"], inter_data["chain"]
-                    )
-                    mol_map = ligand_mol_for_map(lig_pdb_map, smi_map)
-                    if mol_map is None:
-                        st.warning("No se pudo construir la molécula del ligando para el mapa 2D.")
-                    else:
-                        try:
-                            svg_map = interaction_map_svg(
-                                mol_map, inter_data["items"],
-                                title=f"{pdb_name} · {inter_data['sel_lig']}", dark=dark_map
-                            )
-                            st.markdown(svg_img_html(svg_map), unsafe_allow_html=True)
-                            st.download_button(
-                                "📥 Mapa 2D (.svg)", svg_map.encode("utf-8"),
-                                file_name=f"{pdb_name}_{inter_data['resname']}_mapa2D.svg", mime="image/svg+xml",
-                                key=f"dl_map_{pdb_name}"
-                            )
-                            if not smi_map.strip():
-                                st.caption("Sin SMILES de referencia los enlaces se infieren por geometría "
-                                           "(anillos sin dobles enlaces). Con red, la app lo descarga de RCSB.")
-                        except Exception as e:
-                            st.warning(f"No se pudo generar el mapa 2D: {e}")
-                    cpx_dl2 = build_complex_pdb(
-                        raw_pdb, tuple(selected_chains),
-                        inter_data["resname"], inter_data["resnum"], inter_data["chain"]
-                    )
-                    st.download_button(
-                        "📥 Complejo proteína–ligando (.pdb) para LigPlot+ / PyMOL",
-                        cpx_dl2.encode("utf-8"), file_name=f"{pdb_name}_{inter_data['resname']}_complejo.pdb",
-                        key=f"dl_cpx_{pdb_name}"
-                    )
-                    st.caption("LigPlot+ es una aplicación Java externa con licencia propia y no puede "
-                               "integrarse en la app; este PDB sirve como entrada.")
-    
-                        
+                    with st.expander("🗺️ Mapa 2D de interacciones", expanded=False):
+                        dark_map = st.checkbox("Fondo oscuro", value=True, key=f"map_dark_{pdb_name}")
+                        smi_map = ensure_smiles(pdb_name, inter_data["sel_lig"], inter_data["resname"])
+                        lig_pdb_map = extract_single_ligand(
+                            raw_pdb, inter_data["resname"], inter_data["resnum"], inter_data["chain"]
+                        )
+                        mol_map = ligand_mol_for_map(lig_pdb_map, smi_map)
+                        if mol_map is None:
+                            st.warning("No se pudo construir la molécula del ligando para el mapa 2D.")
+                        else:
+                            try:
+                                svg_map = interaction_map_svg(
+                                    mol_map, inter_data["items"],
+                                    title=f"{pdb_name} · {inter_data['sel_lig']}", dark=dark_map
+                                )
+                                st.markdown(svg_img_html(svg_map), unsafe_allow_html=True)
+                                st.download_button(
+                                    "📥 Mapa 2D (.svg)", svg_map.encode("utf-8"),
+                                    file_name=f"{pdb_name}_{inter_data['resname']}_mapa2D.svg", mime="image/svg+xml",
+                                    key=f"dl_map_{pdb_name}"
+                                )
+                                if not smi_map.strip():
+                                    st.caption("Sin SMILES de referencia los enlaces se infieren por geometría "
+                                               "(anillos sin dobles enlaces). Con red, la app lo descarga de RCSB.")
+                            except Exception as e:
+                                st.warning(f"No se pudo generar el mapa 2D: {e}")
+                        cpx_dl2 = build_complex_pdb(
+                            raw_pdb, tuple(selected_chains),
+                            inter_data["resname"], inter_data["resnum"], inter_data["chain"]
+                        )
+                        st.download_button(
+                            "📥 Complejo proteína–ligando (.pdb) para LigPlot+ / PyMOL",
+                            cpx_dl2.encode("utf-8"), file_name=f"{pdb_name}_{inter_data['resname']}_complejo.pdb",
+                            key=f"dl_cpx_{pdb_name}"
+                        )
+                        st.caption("LigPlot+ es una aplicación Java externa con licencia propia y no puede "
+                                   "integrarse en la app; este PDB sirve como entrada.")
+
+
 with tab2:
-    if not has_pdb:
-        st.info("👆 Carga primero una estructura en la pestaña **Visor 3D & Preparación** para analizar su secuencia y propiedades fisicoquímicas.")
+    # `result` es None mientras no haya una estructura procesada con al menos una cadena
+    if not has_pdb or result is None:
+        st.info("👆 Carga primero una estructura en la pestaña **Visor 3D & Preparación** (y selecciona "
+                "al menos una cadena) para analizar su secuencia y propiedades fisicoquímicas.")
     else:
         st.markdown("### 📊 Propiedades Fisicoquímicas, Metadatos RCSB y Secuencia")
         chains = result["chains"]
@@ -6922,9 +6905,12 @@ with tab2:
         else:
             st.warning("No se encontraron residuos de aminoácidos en las cadenas seleccionadas.")
 
+
 with tab3:
-    if not has_pdb:
-        st.info("👆 Carga primero una estructura en la pestaña **Visor 3D & Preparación** para preparar el receptor y los ligandos.")
+    # Igual que la pestaña 2: sin estructura procesada no hay receptor que preparar
+    if not has_pdb or result is None:
+        st.info("👆 Carga primero una estructura en la pestaña **Visor 3D & Preparación** (y selecciona "
+                "al menos una cadena) para preparar el receptor y los ligandos.")
     else:
         st.markdown("### 🧪 Preparación para AutoDock Vina")
         st.caption("Añade hidrógenos según el pH, calcula cargas parciales (Gasteiger) y exporta "
@@ -7153,7 +7139,6 @@ with tab3:
                 lp_mol, lp_diam = None, 0.0
                 if lp and HAS_RDKIT:
                     try:
-                        import numpy as np
                         lp_mol = Chem.RemoveHs(Chem.MolFromMolBlock(lp["sdf"], removeHs=False))
                         _xyz_lp = np.array(lp_mol.GetConformer().GetPositions())
                         lp_diam = float(np.linalg.norm(_xyz_lp[:, None, :] - _xyz_lp[None, :, :], axis=2).max())
@@ -7378,7 +7363,8 @@ with tab3:
                     }})();
                     </script>
                     """
-                    components.html(viewer_html + corner_axes_hud, height=520, width=700)
+                    # st.iframe sustituye a st.components.v1.html (obsoleto desde Streamlit 1.56)
+                    st.iframe(viewer_html + corner_axes_hud, width=700, height=520)
                     
                     n_in = sum(len(v) for v in inside.values())
                     st.caption("🟢 Ligando cristalográfico · 🟣 Ligando externo (centrado) · "
@@ -7617,7 +7603,8 @@ with tab3:
                         )
             else:
                 st.warning("⚠️ No se encontraron coordenadas atómicas válidas para calcular la caja de docking.")
-            
+
+
 with tab4:
     st.markdown("### 📈 Análisis de resultados de docking")
     st.caption("Carga las poses (Vina `.pdbqt`, SDF o PDB multimodelo) y analiza sus interacciones "
@@ -7869,6 +7856,7 @@ with tab4:
                 st.warning("No se encontraron poses en el archivo.")
         else:
             st.info("Sube el archivo de resultados (por ejemplo `out.pdbqt` de Vina) o pega su contenido.")
+
 
 with tab5:
     st.markdown("### 🧬 Entrada para GROMACS (dinámica molecular)")
@@ -8219,7 +8207,6 @@ with tab5:
             else:
                 try:
                     # 1. Filtrar HETATM no soportados por AMBER (evita Fatal error en pdb2gmx)
-                    amber_ions = {"NA", "CL", "K", "MG", "ZN", "CA", "FE", "CU", "MN"}
                     clean_prot_lines = []
                     skipped_hets = set()
                     for l in protein_text6.splitlines():
@@ -8227,18 +8214,20 @@ with tab5:
                             clean_prot_lines.append(l)
                         elif l.startswith("HETATM"):
                             rn = l[17:20].strip()
-                            if rn in amber_ions:
+                            if rn in AMBER_IONS:
                                 clean_prot_lines.append(l)
                             else:
                                 skipped_hets.add(rn)
                     filtered_protein_pdb = "\n".join(clean_prot_lines) + "\n"
 
-                    ligand6, lig_files6, net6 = None, None, 0
+                    # La topología del ligando (acpype) la genera el propio run_gromacs.sh
+                    # en la máquina donde se simule: aquí solo viajan el .mol2 y el .sdf.
+                    ligand6, net6 = None, 0
                     if has_lig6:
                         mol2_6, sdf6, net6, _nat6 = mol_to_mol2_sdf(mol6)
                         ligand6 = (mol2_6, sdf6, net6)
 
-                    files6, info6 = build_gmx_package(p6, filtered_protein_pdb, ligand6, lig_files6)
+                    files6, info6 = build_gmx_package(p6, filtered_protein_pdb, ligand6)
                     info6 = dict(info6 or {})
                     info6.setdefault("changes", {})
                     info6.setdefault("n_prot_atoms", 0)
@@ -8259,9 +8248,6 @@ with tab5:
                                 patched_prot.append(l)
                             files6["protein_amber.pdb"] = "\n".join(patched_prot) + "\n"
                             info6["changes"]["CYX"] = len(cyx_keys)
-
-                    built_msg, build_log, summ6 = None, "", None
-                    build_err = None
 
                     files6["README.md"] = build_gmx_readme(
                         p6, has_lig6, net6, info6["changes"], info6["n_prot_atoms"]
@@ -8333,13 +8319,8 @@ with tab5:
                         "files": packed_files,
                         "script": files6.get("run_gromacs.sh", ""),
                         "mdp": {k: v for k, v in files6.items() if k.startswith("mdp/")},
-                        "summary": summ6 if built_msg else None,
-                        "built_msg": built_msg,
-                        "build_err": build_err,
-                        "log": build_log,
                         "info": info6,
                         "net": net6,
-                        "lig_params": bool(lig_files6),
                     }
                 except Exception as e:
                     st.session_state.pop("gmx_pkg", None)
@@ -8353,29 +8334,11 @@ with tab5:
                     "Se excluyeron cofactores/HETATM no soportados automáticamente por AMBER en `pdb2gmx`: "
                     f"**{', '.join(pkg['info']['skipped_hets'])}** (requieren parametrización `.itp` propia)."
                 )
-            if pkg["build_err"]:
-                st.warning("El paquete se generó, pero la construcción con GROMACS falló: " + pkg["build_err"])
-            elif pkg["built_msg"]:
-                st.success(
-                    "✅ Sistema construido y validado con `grompp` (minimización, NVT, NPT y producción): "
-                    + pkg["built_msg"]
-                )
-                s_ = pkg["summary"]
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Átomos", f"{s_['atoms']:,}")
-                m2.metric("Aguas", f"{s_['molecules'].get('SOL', 0):,}")
-                m3.metric("Na⁺ / Cl⁻", f"{s_['molecules'].get('NA', 0)} / {s_['molecules'].get('CL', 0)}")
-                m4.metric("Caja (nm)", " × ".join(f"{float(x):.1f}" for x in s_["box"]))
-            else:
-                st.success("✅ Paquete generado.")
+            st.success("✅ Paquete generado.")
             if has_lig6:
                 st.caption(
-                    f"Ligando: carga neta {pkg['net']:+d} · "
-                    + (
-                        "topología GAFF generada aquí con acpype."
-                        if pkg["lig_params"]
-                        else "sin topología: el script ejecutará acpype donde corras GROMACS."
-                    )
+                    f"Ligando: carga neta {pkg['net']:+d} · la topología GAFF la genera `acpype` "
+                    "en la máquina donde ejecutes GROMACS (lo hace `run_gromacs.sh`)."
                 )
             if pkg["info"]["changes"]:
                 st.caption(
@@ -8398,12 +8361,10 @@ with tab5:
             with st.expander("⚙️ Parámetros .mdp"):
                 mdp_pick = st.selectbox("Fase:", sorted(pkg["mdp"]), key="gm_mdp_pick")
                 st.code(pkg["mdp"][mdp_pick], language="ini")
-            if pkg["log"]:
-                with st.expander("🧾 Registro de GROMACS"):
-                    st.code(pkg["log"][-6000:], language="text")
         elif pkg:
-            st.caption("Los ajustes han cambiado: pulsa de nuevo «Generar paquete GROMACS».")   
-            
+            st.caption("Los ajustes han cambiado: pulsa de nuevo «Generar paquete GROMACS».")
+
+
 with tab6:
     st.markdown("### ⚡ Entrada para OpenMM (Dinámica Molecular en GPU)")
     st.caption("Genera un paquete en Python listo para ejecutar en clústeres GPU (SLURM) o estaciones de trabajo. "
@@ -8576,12 +8537,11 @@ with tab6:
             else:
                 try:
                     # Filtrar HETATM no soportados automáticamente por OpenMM ForceField
-                    amber_ions = {"NA", "CL", "K", "MG", "ZN", "CA", "FE", "CU", "MN"}
                     clean_prot7 = []
                     for l in protein_text7.splitlines():
                         if l.startswith(("ATOM", "TER")):
                             clean_prot7.append(l)
-                        elif l.startswith("HETATM") and l[17:20].strip() in amber_ions:
+                        elif l.startswith("HETATM") and l[17:20].strip() in AMBER_IONS:
                             clean_prot7.append(l)
                     filtered_prot7 = "\n".join(clean_prot7) + "\n"
 
@@ -8624,136 +8584,136 @@ with tab6:
         elif pkg7:
             st.caption("Los ajustes han cambiado: pulsa de nuevo «Generar paquete OpenMM».")
 
+
 with tab7:
-        st.markdown("### 📉 Visor y Analizador de Trayectorias GROMACS / OpenMM (`.xvg`)")
-        st.caption("Sube los archivos `.xvg` generados por GROMACS (`rmsd_protein.xvg`, `rmsd_ligand.xvg`, "
-                   "`rmsf.xvg`, `gyrate.xvg`, `hbond.xvg`, energía, temperatura...) para visualizar gráficas, "
-                   "calcular medias ± SD en fase estacionaria y exportar figuras listas para publicación.")
+    st.markdown("### 📉 Visor y Analizador de Trayectorias GROMACS / OpenMM (`.xvg`)")
+    st.caption("Sube los archivos `.xvg` generados por GROMACS (`rmsd_protein.xvg`, `rmsd_ligand.xvg`, "
+               "`rmsf.xvg`, `gyrate.xvg`, `hbond.xvg`, energía, temperatura...) para visualizar gráficas, "
+               "calcular medias ± SD en fase estacionaria y exportar figuras listas para publicación.")
 
-        up_xvgs = st.file_uploader(
-            "Sube uno o varios archivos `.xvg`:",
-            type=["xvg"],
-            accept_multiple_files=True,
-            key="xvg_uploader"
-        )
+    up_xvgs = st.file_uploader(
+        "Sube uno o varios archivos `.xvg`:",
+        type=["xvg"],
+        accept_multiple_files=True,
+        key="xvg_uploader"
+    )
 
-        if not up_xvgs:
-            st.info("👆 Arrastra aquí tus archivos `.xvg` devueltos por el clúster (por ejemplo, los generados "
-                    "automáticamente al final de `run_gromacs.sh`).")
-        else:
-            parsed_files = {}
-            for f_xvg in up_xvgs:
-                try:
-                    raw_txt = f_xvg.getvalue().decode("utf-8", errors="ignore")
-                    parsed_files[f_xvg.name] = parse_xvg(raw_txt)
-                except Exception as e:
-                    st.error(f"Error al leer `{f_xvg.name}`: {e}")
+    if not up_xvgs:
+        st.info("👆 Arrastra aquí tus archivos `.xvg` devueltos por el clúster (por ejemplo, los generados "
+                "automáticamente al final de `run_gromacs.sh`).")
+    else:
+        parsed_files = {}
+        for f_xvg in up_xvgs:
+            try:
+                raw_txt = f_xvg.getvalue().decode("utf-8", errors="ignore")
+                parsed_files[f_xvg.name] = parse_xvg(raw_txt)
+            except Exception as e:
+                st.error(f"Error al leer `{f_xvg.name}`: {e}")
 
-            if parsed_files:
-                c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([1.2, 1, 1])
-                with c_ctrl1:
-                    dark_xvg = st.checkbox("Tema oscuro en gráficas", value=True, key="xvg_dark")
-                with c_ctrl2:
-                    smooth_xvg = st.slider("Suavizado (media móvil, puntos)", 1, 50, 1, key="xvg_smooth")
-                with c_ctrl3:
-                    eq_pct = st.slider("Fase estacionaria (último % del eje X)", 10, 100, 50, 5, key="xvg_eq_pct",
-                                       help="Porcentaje final de la trayectoria sobre el que se calculan la media y SD.")
+        if parsed_files:
+            c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([1.2, 1, 1])
+            with c_ctrl1:
+                dark_xvg = st.checkbox("Tema oscuro en gráficas", value=True, key="xvg_dark")
+            with c_ctrl2:
+                smooth_xvg = st.slider("Suavizado (media móvil, puntos)", 1, 50, 1, key="xvg_smooth")
+            with c_ctrl3:
+                eq_pct = st.slider("Fase estacionaria (último % del eje X)", 10, 100, 50, 5, key="xvg_eq_pct",
+                                   help="Porcentaje final de la trayectoria sobre el que se calculan la media y SD.")
 
-                summary_rows = []
-                for fname, pdata in parsed_files.items():
-                    x_arr = pdata["x"]
-                    x_start, x_end = float(x_arr.min()), float(x_arr.max())
-                    span = x_end - x_start
-                    win_start = x_end - span * (eq_pct / 100.0)
-                    mask = (x_arr >= win_start) & (x_arr <= x_end)
+            summary_rows = []
+            for fname, pdata in parsed_files.items():
+                x_arr = pdata["x"]
+                x_start, x_end = float(x_arr.min()), float(x_arr.max())
+                span = x_end - x_start
+                win_start = x_end - span * (eq_pct / 100.0)
+                mask = (x_arr >= win_start) & (x_arr <= x_end)
 
-                    for idx, sname in enumerate(pdata["series"]):
-                        y_sub = pdata["y"][:, idx][mask] if any(mask) else pdata["y"][:, idx]
-                        summary_rows.append({
-                            "Archivo": fname,
-                            "Métrica": pdata["title"],
-                            "Serie": sname,
-                            "Intervalo analizado": f"{win_start:.2f} – {x_end:.2f}",
-                            "Media": round(float(y_sub.mean()), 4),
-                            "SD (±)": round(float(y_sub.std()), 4),
-                            "Mínimo": round(float(y_sub.min()), 4),
-                            "Máximo": round(float(y_sub.max()), 4),
-                        })
+                for idx, sname in enumerate(pdata["series"]):
+                    y_sub = pdata["y"][:, idx][mask] if any(mask) else pdata["y"][:, idx]
+                    summary_rows.append({
+                        "Archivo": fname,
+                        "Métrica": pdata["title"],
+                        "Serie": sname,
+                        "Intervalo analizado": f"{win_start:.2f} – {x_end:.2f}",
+                        "Media": round(float(y_sub.mean()), 4),
+                        "SD (±)": round(float(y_sub.std()), 4),
+                        "Mínimo": round(float(y_sub.min()), 4),
+                        "Máximo": round(float(y_sub.max()), 4),
+                    })
 
-                st.markdown("#### 📊 Resumen estadístico (fase estacionaria)")
-                st.dataframe(summary_rows, hide_index=True, width='stretch')
+            st.markdown("#### 📊 Resumen estadístico (fase estacionaria)")
+            st.dataframe(summary_rows, hide_index=True, width='stretch')
 
-                # Exportar tabla resumen a CSV
-                csv_lines = ["Archivo,Metrica,Serie,Intervalo,Media,SD,Minimo,Maximo"]
-                for r in summary_rows:
-                    csv_lines.append(
-                        f"\"{r['Archivo']}\",\"{r['Métrica']}\",\"{r['Serie']}\","
-                        f"\"{r['Intervalo analizado']}\",{r['Media']},{r['SD (±)']},{r['Mínimo']},{r['Máximo']}"
-                    )
-                st.download_button(
-                    "📥 Descargar tabla estadística (.csv)",
-                    "\n".join(csv_lines).encode("utf-8"),
-                    file_name="resumen_MD_xvg.csv",
-                    mime="text/csv",
-                    key="xvg_dl_csv"
+            # Exportar tabla resumen a CSV
+            csv_lines = ["Archivo,Metrica,Serie,Intervalo,Media,SD,Minimo,Maximo"]
+            for r in summary_rows:
+                csv_lines.append(
+                    f"\"{r['Archivo']}\",\"{r['Métrica']}\",\"{r['Serie']}\","
+                    f"\"{r['Intervalo analizado']}\",{r['Media']},{r['SD (±)']},{r['Mínimo']},{r['Máximo']}"
                 )
+            st.download_button(
+                "📥 Descargar tabla estadística (.csv)",
+                "\n".join(csv_lines).encode("utf-8"),
+                file_name="resumen_MD_xvg.csv",
+                mime="text/csv",
+                key="xvg_dl_csv"
+            )
 
-                st.markdown("---")
-                st.markdown("#### 📈 Gráficas interactivas y exportación para publicación")
+            st.markdown("---")
+            st.markdown("#### 📈 Gráficas interactivas y exportación para publicación")
 
-                for fname, pdata in parsed_files.items():
-                    with st.container(border=True):
-                        x_arr = pdata["x"]
-                        x_min_val, x_max_val = float(x_arr.min()), float(x_arr.max())
-                        span = max(x_max_val - x_min_val, 1e-6)
-                        default_w0 = x_max_val - span * (eq_pct / 100.0)
+            for fname, pdata in parsed_files.items():
+                with st.container(border=True):
+                    x_arr = pdata["x"]
+                    x_min_val, x_max_val = float(x_arr.min()), float(x_arr.max())
+                    span = max(x_max_val - x_min_val, 1e-6)
+                    default_w0 = x_max_val - span * (eq_pct / 100.0)
 
-                        st.markdown(f"**`{fname}`** — *{pdata['title']}*")
-                        is_rmsf = "rmsf" in fname.lower() or "residue" in pdata["xlabel"].lower()
+                    st.markdown(f"**`{fname}`** — *{pdata['title']}*")
+                    is_rmsf = "rmsf" in fname.lower() or "residue" in pdata["xlabel"].lower()
 
-                        if not is_rmsf and x_max_val > x_min_val:
-                            w_range = st.slider(
-                                f"Ventana de promediado ({pdata['xlabel']}):",
-                                min_value=x_min_val,
-                                max_value=x_max_val,
-                                value=(float(default_w0), float(x_max_val)),
-                                key=f"win_{fname}"
-                            )
-                            fig = render_xvg_figure(
-                                pdata, w_range[0], w_range[1],
-                                dark=dark_xvg, show_window=True, smooth_win=smooth_xvg
-                            )
-                        else:
-                            fig = render_xvg_figure(
-                                pdata, x_min_val, x_max_val,
-                                dark=dark_xvg, show_window=False, smooth_win=1
-                            )
+                    if not is_rmsf and x_max_val > x_min_val:
+                        w_range = st.slider(
+                            f"Ventana de promediado ({pdata['xlabel']}):",
+                            min_value=x_min_val,
+                            max_value=x_max_val,
+                            value=(float(default_w0), float(x_max_val)),
+                            key=f"win_{fname}"
+                        )
+                        fig = render_xvg_figure(
+                            pdata, w_range[0], w_range[1],
+                            dark=dark_xvg, show_window=True, smooth_win=smooth_xvg
+                        )
+                    else:
+                        fig = render_xvg_figure(
+                            pdata, x_min_val, x_max_val,
+                            dark=dark_xvg, show_window=False, smooth_win=1
+                        )
 
-                        st.pyplot(fig, width='stretch')
+                    st.pyplot(fig, width='stretch')
 
-                        buf_png = io.BytesIO()
-                        fig.savefig(buf_png, format="png", dpi=300, bbox_inches="tight")
-                        buf_svg = io.BytesIO()
-                        fig.savefig(buf_svg, format="svg", bbox_inches="tight")
-                        import matplotlib.pyplot as plt
-                        plt.close(fig)
+                    buf_png = io.BytesIO()
+                    fig.savefig(buf_png, format="png", dpi=300, bbox_inches="tight")
+                    buf_svg = io.BytesIO()
+                    fig.savefig(buf_svg, format="svg", bbox_inches="tight")
+                    plt.close(fig)   # libera la figura: si no, Matplotlib las acumula en memoria
 
-                        dl1, dl2 = st.columns(2)
-                        with dl1:
-                            st.download_button(
-                                f"📥 PNG 300 DPI ({fname}.png)",
-                                buf_png.getvalue(),
-                                file_name=f"{fname.rsplit('.', 1)[0]}.png",
-                                mime="image/png",
-                                width='stretch',
-                                key=f"png_{fname}"
-                            )
-                        with dl2:
-                            st.download_button(
-                                f"📥 Vectorial SVG ({fname}.svg)",
-                                buf_svg.getvalue(),
-                                file_name=f"{fname.rsplit('.', 1)[0]}.svg",
-                                mime="image/svg+xml",
-                                width='stretch',
-                                key=f"svg_{fname}"
-                            )
+                    dl1, dl2 = st.columns(2)
+                    with dl1:
+                        st.download_button(
+                            f"📥 PNG 300 DPI ({fname}.png)",
+                            buf_png.getvalue(),
+                            file_name=f"{fname.rsplit('.', 1)[0]}.png",
+                            mime="image/png",
+                            width='stretch',
+                            key=f"png_{fname}"
+                        )
+                    with dl2:
+                        st.download_button(
+                            f"📥 Vectorial SVG ({fname}.svg)",
+                            buf_svg.getvalue(),
+                            file_name=f"{fname.rsplit('.', 1)[0]}.svg",
+                            mime="image/svg+xml",
+                            width='stretch',
+                            key=f"svg_{fname}"
+                        )
