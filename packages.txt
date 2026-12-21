@@ -1,4 +1,2 @@
-openbabel
-libopenbabel-dev
 libxrender1
 libxext6

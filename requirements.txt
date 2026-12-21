@@ -1,26 +1,21 @@
 # --- Núcleo de la app ---
-streamlit>=1.40
+streamlit>=1.56        # 1.56 es la primera versión con st.iframe (sustituto de st.components.v1.html)
 biopython
 py3Dmol
-stmol
-ipython_genutils      # stmol importa ipywidgets, que lo necesita
 numpy
 pandas
-scipy   
-matplotlib            # Gráficas de trayectorias .xvg (Pestaña 7)
-              # RMSD de respaldo y utilidades
-
+scipy                  # RMSD de respaldo (emparejamiento óptimo por elemento)
+matplotlib             # Gráficas de trayectorias .xvg (Pestaña 7)
+# stmol e ipython_genutils ya no hacen falta: la app dibuja los visores py3Dmol
+# con st.iframe (la función showmol() propia de Docking_prep.py).
 # --- Preparación de ligandos y receptor ---
 rdkit
 openbabel-wheel
 meeko
 gemmi                 # lo necesita Meeko
 pdb2pqr               # incluye PROPKA
-
-
 # --- Interacciones (PLIP) ---
 plip
-
 # --- Opcional: exportar la sesión .pse de PyMOL en local ---
 # (en Streamlit Cloud no hay PyMOL; la app entrega un ZIP con el script .pml)
 # pymol-open-source>=3.0.0a0
