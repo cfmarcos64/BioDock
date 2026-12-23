@@ -217,7 +217,7 @@ def get_structure_heterogens(pdb_text):
     return sorted(list(hets))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=128, ttl=3600)
 def extract_single_ligand(pdb_text, resname, resnum, chain_id):
     """PDB con un único ligando (residuo concreto)."""
     structure = PDB.PDBParser(QUIET=True).get_structure("l", io.StringIO(pdb_text))
@@ -262,8 +262,9 @@ def heavy_atoms(mol):
 
 
 def safe_name(text, default="lig"):
-    t = re.sub(r"[^A-Za-z0-9_.-]", "_", (text or "").strip())[:40].strip("._")
-    return t or default
+    # Igual que en interaction_map_svg(): nada de llamar «t» a una variable local.
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", (text or "").strip())[:40].strip("._")
+    return name or default
 
 
 def zip_files(files):
@@ -399,7 +400,7 @@ def _dist(a, b):
     return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id):
     """Complejo para el análisis: proteína (cadenas elegidas) + aguas + iones + UN ligando (con CONECT)."""
     selected = set(chains)
@@ -572,14 +573,14 @@ def _geometric_interactions(complex_pdb, resname, resnum, chain_id):
     return items
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def _plip_cached(raw_pdb, chains, resname, resnum, chain_id, _version=_ANALYSIS_VERSION):
     """Solo se cachean los éxitos: si PLIP lanza una excepción, Streamlit no guarda nada."""
     cpx = build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id)
     return _plip_interactions(cpx, f"{resname}:{chain_id}:{resnum}")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def _geometric_cached(raw_pdb, chains, resname, resnum, chain_id, _version=_ANALYSIS_VERSION):
     cpx = build_complex_pdb(raw_pdb, chains, resname, resnum, chain_id)
     return _geometric_interactions(cpx, resname, resnum, chain_id)
@@ -756,8 +757,10 @@ def interaction_map_svg(mol, items, title="", dark=True, width=900, height=720):
             dash = _DASH.get(tipo, "6,4")
             out.append(f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
                        f'stroke="{lc}" stroke-width="2.2" stroke-dasharray="{dash}" stroke-linecap="round"/>')
-            t = 0.42 + 0.12 * e_i
-            lx, ly = ax + (ex - ax) * t, ay + (ey - ay) * t
+            # OJO: esta variable no puede llamarse «t»: sombrearía la función de traducción
+            # t() que se usa más abajo en la leyenda («'float' object is not callable»).
+            frac = 0.42 + 0.12 * e_i
+            lx, ly = ax + (ex - ax) * frac, ay + (ey - ay) * frac
             labels_svg.append(   # halo (trazo) + texto: se ve igual en navegadores y en visores SVG simples
                 f'<text x="{lx:.1f}" y="{ly - 4:.1f}" font-size="11" fill="{bg_text}" stroke="{bg_text}" '
                 f'stroke-width="3.5" text-anchor="middle">{dist:.2f}</text>'
@@ -1784,7 +1787,7 @@ def residue_ss(segments, chain_id, resnum):
     return 'C'
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def get_chain_summary(pdb_text):
     """Devuelve {cadena: nº de aminoácidos} para todas las cadenas del primer modelo."""
     structure = PDB.PDBParser(QUIET=True).get_structure("s", io.StringIO(pdb_text))
@@ -1792,7 +1795,7 @@ def get_chain_summary(pdb_text):
     return {chain.id: sum(1 for r in chain if is_amino_acid(r)) for chain in model}
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def process_pdb_structure(pdb_text, selected_chains, remove_water, remove_ions, retained_heterogens=()):
     selected = set(selected_chains)
     retained_set = set(retained_heterogens)
@@ -2064,7 +2067,7 @@ def build_3dmol_view(pdb_str, ligand_str, style_type, color_mode, show_protein, 
     return view
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def pocket_residues(protein_pdb, ligand_pdb, dist=5.0):
     """Residuos con algún átomo pesado a <= dist Å de algún átomo del ligando."""
     if not ligand_pdb or not ligand_pdb.strip():
@@ -2702,6 +2705,24 @@ def prepare_receptor(pdb_str, ph, method):
 
     n_qt = sum(1 for l in pdbqt.splitlines() if l.startswith(("ATOM", "HETATM")))
     return {"pdbqt": pdbqt, "pdb": pdb_h, "n_h": n_h, "n_atoms_pdbqt": n_qt, "info": info}
+
+
+@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
+def prepare_receptor_cached(pdb_str, ph, method):
+    """Igual que prepare_receptor(), pero el resultado se reutiliza entre sesiones.
+
+    En una práctica con 15-20 alumnos sobre la misma proteína, PDB2PQR + PROPKA se
+    ejecutaba una vez por alumno (es el paso más caro de la app). Con la caché solo
+    se calcula la primera vez y los demás reciben el mismo PDBQT al instante. La clave
+    es el texto del PDB limpio, el pH y el método: otro receptor, u otro pH, se calcula aparte.
+    """
+    return prepare_receptor(pdb_str, ph, method)
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=3600)
+def prepare_ligand_cached(lig_pdb, smiles, ph, name):
+    """Igual que prepare_ligand(), compartido entre sesiones (ver prepare_receptor_cached)."""
+    return prepare_ligand(lig_pdb, smiles, ph, name)
 
 
 def render_ligand_results(results, pdb_name, prefix, kind="ext"):
@@ -3506,7 +3527,7 @@ def detect_pose_format(filename, text):
     return "pdb"
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32, ttl=3600)
 def load_poses(filename, text, smiles=""):
     """Devuelve (poses, método, avisos). Cada pose: dict(molblock, score, rmsd_lb, rmsd_ub)."""
     fmt = detect_pose_format(filename, text)
@@ -3614,7 +3635,7 @@ def build_pose_complex(protein_pdb, mol, chain="Z", resname="LIG", resnum=1):
     return text, f"{resname}:{chain}:{resnum}"
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
 def _plip_complex_cached(complex_pdb, key, _version=_ANALYSIS_VERSION):
     return _plip_interactions(complex_pdb, key)
 
@@ -7060,7 +7081,7 @@ with tab3:
                         try:
                             with st.spinner("Preparando ligando..."):
                                 lig_pdb = cryst_lig_pdb or extract_single_ligand(raw_pdb, resname, resnum, chain_id)
-                                prep = prepare_ligand(lig_pdb, smiles, ph, resname)
+                                prep = prepare_ligand_cached(lig_pdb, smiles, ph, resname)
                                 prep["ok"] = True
                             st.session_state["lig_prep"] = (lig_sig, prep)
                             st.session_state["last_ligand_name"] = resname
@@ -7142,7 +7163,7 @@ with tab3:
                              key="btn_rec"):
                     try:
                         with st.spinner("Protonando y calculando cargas (puede tardar en proteínas grandes)..."):
-                            rec = prepare_receptor(result["cleaned"], ph, method)
+                            rec = prepare_receptor_cached(result["cleaned"], ph, method)
                         st.session_state["rec_prep"] = (rec_sig, rec)
                     except Exception as e:
                         st.session_state.pop("rec_prep", None)
