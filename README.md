@@ -80,12 +80,12 @@ Abrir directamente en **Streamlit Cloud**: https://biodock-studio.streamlit.app/
 
 ## 📄 Autoría y Licencia
 
-This project is licensed under the CC BY-NC-SA 4.0 Licence. See the [LICENSE](LICENCIA) file for further details.
+This project is licensed under the CC BY-NC-SA 4.0 License. See the [LICENSE](LICENSE) file for further details.
 
 ---
 
 ## 👤 Author & Contact
 * **Created by**: Carlos Fernández Marcos
 * **Institution**: Universidad de Extremadura (University of Extremadura, Spain)
-* **GitHub**: [@cfmarcos64](https://github.com/cfmarcos64)
+* **GitHub**: [@cfmarcos64](https://github.com/cfmarcos64)º    
 * **Email**: cfmarcos@unex.es
